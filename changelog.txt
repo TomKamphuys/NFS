@@ -1,6 +1,7 @@
 --------
 28/11/26
 --------
+v0.5.0
 
 Measurement review now validates WAV headers and reports empty, truncated or
 unreadable linear IRs, raw captures and full distortion IRs as needing re-capture.
