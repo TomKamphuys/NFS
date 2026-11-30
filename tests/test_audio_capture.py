@@ -2,11 +2,13 @@ import nfs.audio_capture as capture_io
 """Capture/DSP regressions using synthetic signals; no real hardware is opened."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import configparser
 import importlib
 import json
 import shutil
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -62,7 +64,8 @@ def test_live_meter_always_active(monkeypatch, operation):
         def __exit__(self, *args):
             self.close()
 
-    monkeypatch.setattr(capture_io.sd, 'Stream', Stream)
+    monkeypatch.setitem(sys.modules, 'sounddevice', None)
+    monkeypatch.setattr(capture_io, 'sd', SimpleNamespace(Stream=Stream))
     if operation == 'sweep':
         result = engine._run_sweep()
         np.testing.assert_array_equal(result['raw_recordings'][0], loop)
