@@ -154,8 +154,6 @@ EDITABLE_SCHEMA: Dict[str, List[SchemaEntry]] = {
     "sweep": [
         ("max_capture_retries", "int", "Maximum capture attempts per measurement point.", None),
         ('stop_on_capture_failure', 'bool', 'Stop the scan when a point exhausts all capture attempts.', None),
-        ("retry_psr_threshold", "float", "Minimum accepted loopback marker PSR.", None),
-        ("retry_thd_threshold", "float", "Maximum accepted total harmonic distortion (%).", None),
         *[(detector.enabled_key, "bool", detector.description, None)
           for detector in DEFAULT_DETECTORS],
         ("naming_convention", "choice",
@@ -395,6 +393,17 @@ def validate_dut_volume(config_file: str) -> list[str]:
     return missing
 
 
+_OBSOLETE_SWEEP_KEYS = (
+    "retry_check_loopback_silence",
+    "retry_check_mic_silence",
+    "retry_check_psr",
+    "retry_check_thd",
+    "retry_check_stream_health",
+    "retry_psr_threshold",
+    "retry_thd_threshold",
+)
+
+
 def save_config_values(
     config_file: str,
     values: Dict[Tuple[str, str], object],
@@ -425,6 +434,10 @@ def save_config_values(
             parser.add_section(section)
         parser.set(section, key, _format_for_ini(kind, typed))
 
+    if parser.has_section("sweep"):
+        for key in _OBSOLETE_SWEEP_KEYS:
+            parser.remove_option("sweep", key)
+
     backup_path = path.with_suffix(".old")
     try:
         import shutil
@@ -438,5 +451,3 @@ def save_config_values(
     logger.info(f"Configuration values saved to {path}; rebuilding dependent objects.")
     if on_apply is not None:
         on_apply()
-
-

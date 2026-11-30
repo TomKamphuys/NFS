@@ -27,7 +27,7 @@ def test_stage_selection_and_first_rejection_short_circuit():
     checks = [Mock(return_value=None), Mock(return_value=CaptureIssue('second', 'bad')),
               Mock(side_effect=AssertionError('must not run'))]
     detectors = tuple(replace(DEFAULT_DETECTORS[0], check=check) for check in checks)
-    context = CaptureContext({}, 48000, {}, metrics={})
+    context = CaptureContext({}, 48000, {DEFAULT_DETECTORS[0].enabled_key: True}, metrics={})
     assert find_issue(detectors, 'metrics', context) is None
     for check in checks:
         check.assert_not_called()
@@ -54,12 +54,25 @@ def test_detector_errors_propagate_instead_of_accepting_capture():
     check = Mock(side_effect=RuntimeError('broken detector'))
     with pytest.raises(RuntimeError, match='broken detector'):
         find_issue((replace(DEFAULT_DETECTORS[0], check=check),),
-                   'raw', CaptureContext({}, 48000, {}))
+                   'raw', CaptureContext({}, 48000, {DEFAULT_DETECTORS[0].enabled_key: True}))
 
 
 def test_metrics_stage_requires_metrics():
     with pytest.raises(ValueError, match='require calculated metrics'):
         find_issue(DEFAULT_DETECTORS, 'metrics', CaptureContext({}, 48000, {}))
+
+
+def test_removed_quality_and_silence_checks_are_not_registered_or_rejected():
+    assert tuple(detector.name for detector in DEFAULT_DETECTORS) == ('loopback_reference',)
+    capture = {
+        'capture_metadata': {},
+        'raw_recordings': (np.zeros(48000), np.zeros(48000)),
+    }
+    context = CaptureContext(capture, 48000, {'retry_check_loopback_reference': False},
+                             metrics={'psr': 0.0, 'thd_pct': 100.0})
+    assert find_issue(DEFAULT_DETECTORS, 'raw', context) is None
+    assert find_issue(DEFAULT_DETECTORS, 'metrics', context) is None
+
 
 @pytest.mark.parametrize("event", [
     {"status": "input overflow"},

@@ -161,8 +161,6 @@ class AudioFactory:
             **{detector.enabled_key: config.getboolean(
                 sweep_section, detector.enabled_key, fallback=detector.default_enabled)
                 for detector in DEFAULT_DETECTORS},
-            'retry_psr_threshold': config.getfloat(sweep_section, 'retry_psr_threshold', fallback=3.0),
-            'retry_thd_threshold': config.getfloat(sweep_section, 'retry_thd_threshold', fallback=10.0),
         }
 
         # Initialize core components

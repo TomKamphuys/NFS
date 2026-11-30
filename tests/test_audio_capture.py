@@ -16,8 +16,7 @@ import soundfile as sf
 from scipy import signal
 
 import nfs.audio as audio
-from nfs.capture_detection import (CaptureContext, CaptureDetector, CaptureIssue, stream_health,
-                                   loopback_gaps, microphone_gaps, psr_quality, thd_quality)
+from nfs.capture_detection import CaptureContext, CaptureDetector, CaptureIssue, stream_health
 from nfs.audio import AlignmentEngine, MarkerGenerator, SweepGenerator, DeconvolutionEngine, HarmonicInjector, DSPUtils
 from nfs.audio import SINE_RMS_FROM_PEAK
 from nfs.audio_factory import AudioFactory
@@ -113,10 +112,6 @@ def make_engine(first=False, injected=False):
         naming_convention="dimitri",
         max_capture_retries=3,
         retry_check_stream_health=False,
-        retry_check_loopback_silence=True,
-        retry_check_mic_silence=True,
-        retry_psr_threshold=3.0,
-        retry_thd_threshold=10.0,
     )
     return audio.Audio(
         hw,
@@ -666,7 +661,6 @@ def test_check_stream_health_detects_underflow(monkeypatch):
     monkeypatch.setattr(importlib.import_module(stream_health.__module__), 'logger', log)
     e = make_engine()
     e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
     result = {
         'capture_metadata': {
             'stream_status': [
@@ -684,7 +678,6 @@ def test_check_stream_health_detects_underflow(monkeypatch):
 def test_check_stream_health_detects_overflow():
     e = make_engine()
     e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
     result = {
         'capture_metadata': {
             'stream_status': [
@@ -699,7 +692,6 @@ def test_check_stream_health_detects_overflow():
 def test_check_stream_health_clean_when_no_flags():
     e = make_engine()
     e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
     result = {
         'capture_metadata': {
             'stream_status': []
@@ -712,46 +704,11 @@ def test_check_stream_health_clean_when_no_flags():
 def test_check_stream_health_clean_when_empty_status():
     e = make_engine()
     e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
     result = {
         'capture_metadata': {},
         'raw_recordings': (np.ones(1000), np.ones(1000)),
     }
     assert stream_health(CaptureContext(result, e.hw["fs"], e.cap)) is None
-
-
-def test_check_silence_gaps_detects_gap_in_loopback(monkeypatch):
-    log = Mock()
-    monkeypatch.setattr(importlib.import_module(loopback_gaps.__module__), 'logger', log)
-    e = make_engine()
-    e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
-    fs = 48000
-    guard_samples = 480  # 10 ms guard
-    sweep_samples = 72000  # 1.5 s sweep
-    sweep_start = 10000  # arbitrary position
-    total = sweep_start + sweep_samples + 2000
-    loopback = np.ones(total, dtype=np.float32) * 0.5
-    # Insert a silence gap inside the active sweep portion (after guard)
-    gap_start = sweep_start + guard_samples + 10000
-    gap_end = gap_start + 2000  # ~40 ms of silence — wider than window size
-    loopback[gap_start:gap_end] = 0.0
-    result = {
-        'capture_metadata': {
-            'sweep_samples': sweep_samples,
-            'guard_samples': guard_samples,
-            'aligned_repeats': [
-                {'sweep_start_sample': sweep_start},
-            ],
-        },
-        'raw_recordings': (loopback, np.ones(total, dtype=np.float32)),
-    }
-    assert loopback_gaps(CaptureContext(result, e.hw["fs"], e.cap)) is not None
-    message = log.warning.call_args.args[0]
-    assert 'Loopback silence gap' in message
-    assert 'window_start_sample=' in message
-    assert 'rms=' in message
-    assert 'threshold=' in message
 
 
 def test_unreliable_marker_logs_search_and_loopback_levels(monkeypatch):
@@ -774,214 +731,9 @@ def test_unreliable_marker_logs_search_and_loopback_levels(monkeypatch):
     assert 'loopback_rms=0' in message
 
 
-def test_check_silence_gaps_clean_loopback():
-    e = make_engine()
-    e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
-    fs = 48000
-    guard_samples = 480
-    sweep_samples = 72000
-    sweep_start = 10000
-    total = sweep_start + sweep_samples + 2000
-    loopback = np.ones(total, dtype=np.float32) * 0.5
-    result = {
-        'capture_metadata': {
-            'sweep_samples': sweep_samples,
-            'guard_samples': guard_samples,
-            'aligned_repeats': [
-                {'sweep_start_sample': sweep_start},
-            ],
-        },
-        'raw_recordings': (loopback, np.ones(total, dtype=np.float32)),
-    }
-    assert loopback_gaps(CaptureContext(result, e.hw["fs"], e.cap)) is None
-
-
-def test_check_silence_gaps_ignores_silence_in_pre_post_region():
-    e = make_engine()
-    e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
-    fs = 48000
-    guard_samples = 480
-    sweep_samples = 72000
-    sweep_start = 10000
-    total = sweep_start + sweep_samples + 2000
-    loopback = np.ones(total, dtype=np.float32) * 0.5
-    # Silence before the sweep should not trigger
-    loopback[0:sweep_start] = 0.0
-    # Silence in guard samples should not trigger
-    loopback[sweep_start:sweep_start + guard_samples] = 0.0
-    loopback[sweep_start + sweep_samples - guard_samples:sweep_start + sweep_samples] = 0.0
-    # Silence after the sweep should not trigger
-    loopback[sweep_start + sweep_samples:total] = 0.0
-    result = {
-        'capture_metadata': {
-            'sweep_samples': sweep_samples,
-            'guard_samples': guard_samples,
-            'aligned_repeats': [
-                {'sweep_start_sample': sweep_start},
-            ],
-        },
-        'raw_recordings': (loopback, np.ones(total, dtype=np.float32)),
-    }
-    assert loopback_gaps(CaptureContext(result, e.hw["fs"], e.cap)) is None
-
-
-def test_check_mic_silence_gaps_detects_sudden_drop(monkeypatch):
-    """A sudden silence gap in an otherwise strong mic signal is detected."""
-    log = Mock()
-    monkeypatch.setattr(importlib.import_module(microphone_gaps.__module__), 'logger', log)
-    e = make_engine()
-    fs = 48000
-    guard_samples = 480
-    sweep_samples = 72000
-    sweep_start = 10000
-    total = sweep_start + sweep_samples + 2000
-    loopback = np.ones(total, dtype=np.float32) * 0.5
-    mic = np.ones(total, dtype=np.float32) * 0.3
-    # Insert a silence gap inside the active sweep portion
-    gap_start = sweep_start + guard_samples + 10000
-    gap_end = gap_start + 2000  # ~40 ms of silence
-    mic[gap_start:gap_end] = 0.0
-    result = {
-        'capture_metadata': {
-            'sweep_samples': sweep_samples,
-            'guard_samples': guard_samples,
-            'aligned_repeats': [
-                {'sweep_start_sample': sweep_start},
-            ],
-        },
-        'raw_recordings': (loopback, mic),
-    }
-    assert microphone_gaps(CaptureContext(result, e.hw["fs"], e.cap)) is not None
-    message = log.warning.call_args.args[0]
-    assert 'Microphone silence gap' in message
-
-
-def test_check_mic_silence_gaps_passes_low_signal():
-    """A consistently low-signal mic recording (behind the speaker) passes without false positive."""
-    e = make_engine()
-    fs = 48000
-    guard_samples = 480
-    sweep_samples = 72000
-    sweep_start = 10000
-    total = sweep_start + sweep_samples + 2000
-    loopback = np.ones(total, dtype=np.float32) * 0.5
-    # Mic signal is uniformly low — simulating a position behind the speaker
-    mic = np.ones(total, dtype=np.float32) * 0.001
-    result = {
-        'capture_metadata': {
-            'sweep_samples': sweep_samples,
-            'guard_samples': guard_samples,
-            'aligned_repeats': [
-                {'sweep_start_sample': sweep_start},
-            ],
-        },
-        'raw_recordings': (loopback, mic),
-    }
-    assert microphone_gaps(CaptureContext(result, e.hw["fs"], e.cap)) is None
-
-
-def test_check_mic_silence_gaps_passes_gradual_sweep():
-    """A sweep with gradually varying energy (no sudden drops) passes without false positive."""
-    e = make_engine()
-    fs = 48000
-    guard_samples = 480
-    sweep_samples = 72000
-    sweep_start = 10000
-    total = sweep_start + sweep_samples + 2000
-    loopback = np.ones(total, dtype=np.float32) * 0.5
-    # Create a gradual sine-modulated envelope — energy varies smoothly
-    t = np.linspace(0, 1.5, sweep_samples)
-    envelope = 0.1 + 0.2 * (0.5 + 0.5 * np.sin(2 * np.pi * 2 * t))
-    mic = np.zeros(total, dtype=np.float32)
-    check_start = sweep_start + guard_samples
-    check_end = sweep_start + sweep_samples - guard_samples
-    sweep_t = np.linspace(0, 1.5, check_end - check_start)
-    sweep_envelope = 0.1 + 0.2 * (0.5 + 0.5 * np.sin(2 * np.pi * 2 * sweep_t))
-    mic[check_start:check_end] = sweep_envelope * np.sin(2 * np.pi * 1000 * sweep_t)
-    result = {
-        'capture_metadata': {
-            'sweep_samples': sweep_samples,
-            'guard_samples': guard_samples,
-            'aligned_repeats': [
-                {'sweep_start_sample': sweep_start},
-            ],
-        },
-        'raw_recordings': (loopback, mic),
-    }
-    assert microphone_gaps(CaptureContext(result, e.hw["fs"], e.cap)) is None
-
-
-def test_retry_loop_retries_on_mic_silence_gap(tmp_path, monkeypatch):
-    """The capture retry loop catches mic silence gaps and retries."""
-    e = make_engine()
-    e.cap['max_capture_retries'] = 3
-
-    attempts = [0]
-    def run_sweep():
-        attempts[0] += 1
-        capture = _make_archivable_capture(e, [])
-        if attempts[0] < 3:
-            # First two attempts: inject a silence gap in the mic channel
-            mic = np.array(capture['raw_recordings'][1], dtype=np.float32, copy=True)
-            metadata = capture['capture_metadata']
-            sweep_start = metadata['aligned_repeats'][0]['sweep_start_sample']
-            guard = metadata['guard_samples']
-            gap_start = sweep_start + guard + 10000
-            mic[gap_start:gap_start + 2000] = 0.0
-            capture['raw_recordings'] = (capture['raw_recordings'][0], mic)
-        return capture  # The final attempt retains the clean microphone sweep.
-
-    monkeypatch.setattr(e, '_run_sweep', run_sweep)
-
-    ir_path = tmp_path / 'test_ir.wav'
-    dist_path = tmp_path / 'test_dist.wav'
-    result = e.capture_ir(ir_path, dist_path, save=False)
-
-    assert attempts[0] == 3  # Retried twice, succeeded on third
-    assert result['ir_linear'] is not None
-
-
-def test_check_quality_flags_low_psr():
-    e = make_engine()
-    e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
-    metrics = {'psr': 1.5, 'snr_db': 60.0}
-    assert psr_quality(CaptureContext({}, e.hw["fs"], e.cap, metrics)) is not None
-
-
-def test_check_quality_passes_high_psr():
-    e = make_engine()
-    e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
-    metrics = {'psr': 5.0, 'snr_db': 60.0}
-    assert psr_quality(CaptureContext({}, e.hw["fs"], e.cap, metrics)) is None
-
-
-def test_check_quality_ignores_low_snr():
-    e = make_engine()
-    e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
-    # Low SNR should NOT trigger retry — only PSR matters
-    metrics = {'psr': 5.0, 'snr_db': 10.0}
-    assert psr_quality(CaptureContext({}, e.hw["fs"], e.cap, metrics)) is None
-
-
-def test_check_quality_uses_configurable_threshold():
-    e = make_engine()
-    e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 5.0
-    metrics = {'psr': 4.0, 'snr_db': 60.0}
-    assert psr_quality(CaptureContext({}, e.hw["fs"], e.cap, metrics)) is not None
-    metrics = {'psr': 6.0, 'snr_db': 60.0}
-    assert psr_quality(CaptureContext({}, e.hw["fs"], e.cap, metrics)) is None
-
-
 def test_retry_loop_succeeds_on_clean_capture(monkeypatch):
     e = make_engine()
     e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
     p = e._prepare_sweep()
     mic, loop = ideal_capture(p)
     result = e._finish_sweep(p, mic, loop)
@@ -1001,7 +753,6 @@ def test_retry_loop_succeeds_on_clean_capture(monkeypatch):
 def test_retry_loop_retries_on_stream_health_failure(monkeypatch):
     e = make_engine()
     e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
     p = e._prepare_sweep()
     mic, loop = ideal_capture(p)
     result = e._finish_sweep(p, mic, loop)
@@ -1027,43 +778,9 @@ def test_retry_loop_retries_on_stream_health_failure(monkeypatch):
     assert 'error' not in exported
 
 
-def test_retry_loop_retries_on_silence_gap(monkeypatch):
-    e = make_engine()
-    e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
-    p = e._prepare_sweep()
-    mic, loop = ideal_capture(p)
-    result = e._finish_sweep(p, mic, loop)
-    call_count = [0]
-    meta = result['capture_metadata']
-    sweep_start = meta['aligned_repeats'][0]['sweep_start_sample']
-
-    def mock_run_sweep():
-        call_count[0] += 1
-        if call_count[0] < 2:
-            # First attempt has silence gap in loopback sweep portion
-            loopback = loop.copy()
-            # Zero out a 10 ms window inside the sweep portion
-            gap_start = sweep_start + 1000
-            gap_end = gap_start + 2000  # ~40 ms of silence — wider than window size
-            loopback[gap_start:gap_end] = 0.0
-            return {
-                'capture_metadata': dict(meta, stream_status=[]),
-                'raw_recordings': (loopback, mic.copy()),
-            }
-        return result
-
-    monkeypatch.setattr(e, '_run_sweep', mock_run_sweep)
-    exported = e.measure_ir(CylindricalPosition(100, 0, 0), save=False)
-    assert call_count[0] == 2
-    assert exported['ir_linear'] is not None
-    assert 'error' not in exported
-
-
 def test_retry_loop_exhausts_retries_and_returns_failure(monkeypatch):
     e = make_engine()
     e.cap['max_capture_retries'] = 3
-    e.cap['retry_psr_threshold'] = 3.0
     call_count = [0]
 
     def mock_run_sweep():
@@ -1100,28 +817,6 @@ def test_capture_logs_sweep_exception_and_propagates(tmp_path, monkeypatch):
     message = log.exception.call_args.args[0]
     assert 'measurement_ir.wav' in message
     assert 'attempt 1/3' in message
-
-
-def test_quality_rejection_logs_configured_threshold(tmp_path, monkeypatch):
-    e = make_engine()
-    e.cap['max_capture_retries'] = 1
-    e.cap['retry_psr_threshold'] = 4.0
-    log = Mock()
-    monkeypatch.setattr(audio, 'logger', log)
-    monkeypatch.setattr(e, '_run_sweep', lambda: {'capture_metadata': {'sweep_samples': 100}})
-    monkeypatch.setattr(e, '_align_capture', lambda capture: capture)
-    monkeypatch.setattr(e, '_process_capture', lambda result: (np.zeros(1), np.zeros(1)))
-    monkeypatch.setattr(e.verifier, 'calculate_metrics', lambda *args, **kwargs: {
-        'psr': 2.5,
-        'snr_db': 0.0,
-    })
-
-    e.capture_ir(tmp_path / 'measurement_ir.wav', tmp_path / 'measurement_dist.wav', save=False)
-
-    message = next(call.args[0] for call in log.warning.call_args_list
-                   if 'quality below threshold' in call.args[0])
-    assert 'PSR=2.50' in message
-    assert 'threshold=4.00' in message
 
 
 def test_alignment_failure_retains_current_capture_context():
@@ -1219,25 +914,14 @@ def _make_archivable_capture(engine, stream_status=None):
     return capture
 
 
-@pytest.mark.parametrize('rejection', ['stream', 'silence', 'psr'])
-def test_rejected_capture_archive_preserves_raw_channels_and_reference(tmp_path, monkeypatch, rejection):
+def test_stream_health_rejection_archive_preserves_raw_channels_and_reference(tmp_path, monkeypatch):
     e = make_engine()
     e.cap['max_capture_retries'] = 1
     session_dir = tmp_path / 'session'
     e.set_session_directory(session_dir)
-    status = [{'sample': 1234, 'status': 'InputUnderflow'}] if rejection == 'stream' else []
+    status = [{'sample': 1234, 'status': 'InputUnderflow'}]
     capture = _make_archivable_capture(e, status)
     monkeypatch.setattr(e, '_run_sweep', lambda: capture)
-
-    if rejection == 'silence':
-        _replace_loopback_detector(e, lambda context: CaptureIssue('loopback_gaps', 'silence gap in loopback'))
-    elif rejection == 'psr':
-        _replace_loopback_detector(e, lambda context: None)
-        monkeypatch.setattr(e, '_process_capture', lambda result: (np.zeros(1), np.zeros(1)))
-        monkeypatch.setattr(e.verifier, 'calculate_metrics', lambda *args, **kwargs: {
-            'psr': 0.25,
-            'psr_reference': None,
-        })
 
     result = e.capture_ir(
         session_dir / 'measurement_ir.wav', session_dir / 'Distortion' / 'measurement_dist.wav',
@@ -1270,12 +954,7 @@ def test_rejected_capture_archive_preserves_raw_channels_and_reference(tmp_path,
     assert document['observed_stream']['stream_status'] == status
     assert document['detected_alignment_positions']
 
-    expected_reason = {
-        'stream': 'stream health rejection',
-        'silence': 'silence gap in loopback',
-        'psr': 'quality below threshold (PSR=0.25, threshold=3.00)',
-    }[rejection]
-    assert expected_reason in document['reason']
+    assert 'stream health rejection' in document['reason']
     reference_link = document['artifacts']['shared_reference_path_relative_to_failure_json']
     reference_path = (failure_path.parent / reference_link).resolve()
     assert reference_path.is_relative_to((session_dir / 'debug').resolve())
@@ -1354,9 +1033,9 @@ def test_mixed_rejections_archive_each_attempt_and_repeated_measurement_uniquely
     clean_capture = _make_archivable_capture(e)
     captures = iter([underflow, clean_capture, clean_capture, underflow])
     monkeypatch.setattr(e, '_run_sweep', lambda: next(captures))
-    silence_results = iter([True, False])
-    _replace_loopback_detector(e, lambda context: (
-        CaptureIssue('loopback_gaps', 'silence gap in loopback') if next(silence_results) else None))
+    e.detectors = (*e.detectors, CaptureDetector(
+        'test_rejection', 'raw', lambda context: CaptureIssue('test_rejection', 'test rejection'),
+        'retry_check_test_rejection', 'Test rejection', 'Test-only rejection.'))
     monkeypatch.setattr(e, '_process_capture', lambda result: (np.zeros(1), np.zeros(1)))
     monkeypatch.setattr(e.verifier, 'calculate_metrics', lambda *args, **kwargs: {
         'psr': 0.5,
@@ -1377,8 +1056,7 @@ def test_mixed_rejections_archive_each_attempt_and_repeated_measurement_uniquely
                  for path in archive_dirs]
     reasons = [document['reason'] for document in documents]
     assert any('stream health rejection' in reason for reason in reasons)
-    assert any('silence gap in loopback' in reason for reason in reasons)
-    assert any('quality below threshold' in reason for reason in reasons)
+    assert any('test rejection' in reason for reason in reasons)
     assert sorted(document['attempt'] for document in documents) == [1, 1, 2, 3]
     assert not ir_path.exists()
     assert not dist_path.exists()
@@ -1424,12 +1102,6 @@ def test_failed_archive_write_error_is_logged_and_retry_continues(tmp_path, monk
     assert log.exception.call_count == 2
     assert all('continuing capture retries' in call.args[0] for call in log.exception.call_args_list)
     assert not list((session_dir / 'failed').rglob('*_failure.json'))
-
-
-def _replace_loopback_detector(engine, check):
-    engine.detectors = tuple(replace(detector, check=check)
-                             if detector.name == 'loopback_gaps' else detector
-                             for detector in engine.detectors)
 
 
 def test_preview_returns_original_raw_channels_without_saving(monkeypatch, tmp_path):
@@ -1727,21 +1399,6 @@ def test_golden_bootstrap_does_not_call_dsp_alignment(monkeypatch):
     assert engine._run_sweep.call_count == 3
     align.assert_not_called()
     assert 'loopback_reference' in engine._detector_state
-
-
-@pytest.mark.parametrize('channel,check', [(0, loopback_gaps), (1, microphone_gaps)])
-def test_gap_detectors_locate_raw_sweep_without_dsp_alignment(channel, check):
-    from nfs.capture_detection.regions import first_sweep_start
-
-    engine = make_engine()
-    prepared = engine._prepare_sweep()
-    mic, loop = ideal_capture(prepared)
-    raw = engine._raw_capture(prepared, mic, loop)
-    context = CaptureContext(raw, FS, engine.cap)
-    start = first_sweep_start(context) + raw['capture_metadata']['guard_samples'] + 10000
-    raw['raw_recordings'][channel][start:start + 2000] = 0
-    assert check(context) is not None
-    assert 'aligned_repeats' not in raw['capture_metadata']
 
 
 def test_mock_interface_can_prepare_golden_reference_from_raw_captures(mock_config):

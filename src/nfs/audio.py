@@ -420,7 +420,6 @@ class Audio(IAudio):
                 'quality': {
                     'psr': float(psr) if psr is not None else None,
                     'reference_psr': float(reference_psr) if reference_psr is not None else None,
-                    'retry_psr_threshold': self.cap.get('retry_psr_threshold', 3.0),
                 },
                 'artifacts': {
                     'capture_wav': capture_filename,
@@ -537,10 +536,8 @@ class Audio(IAudio):
         The caller is responsible for constructing the output paths using the
         naming convention. This method focuses on audio capture and processing.
 
-        Uses a retry loop with layered dropout detection:
-        - Layer 1: Stream health check (underflow/overflow flags)
-        - Layer 2: Silence gap detection in loopback and microphone recordings
-        - Layer 3: PSR and THD quality gates after deconvolution
+        Uses a retry loop with mandatory stream-health rejection and enabled raw-stage detectors.
+        PSR and THD are calculated and reported after deconvolution but do not reject captures.
         """
         if save:
             ir_path.parent.mkdir(parents=True, exist_ok=True)
@@ -598,7 +595,7 @@ class Audio(IAudio):
                     f"exception will be propagated")
                 raise
 
-            # Deconvolution + quality gate
+            # Deconvolution and metric calculation
             ir_full, ir_linear = self._process_capture(result)
 
             # 4. DSP Verification
@@ -722,7 +719,7 @@ class Audio(IAudio):
         """
         Capture and process IR without saving (for test/preview).
 
-        Uses the same retry loop with layered dropout detection as capture_ir.
+        Uses the same retry loop and detector stages as capture_ir.
         """
         max_retries = self.cap.get('max_capture_retries', 3)
 
@@ -743,7 +740,7 @@ class Audio(IAudio):
                 logger.warning(f"Preview: Alignment failed ({exc}), retry {attempt + 1}/{max_retries}")
                 continue
 
-            # Deconvolution + quality gate
+            # Deconvolution and metric calculation
             ir_full, ir_linear = self._process_capture(result)
 
             # 3. DSP Verification

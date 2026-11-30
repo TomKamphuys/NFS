@@ -10,6 +10,7 @@ pytest.importorskip("PySide6.QtWidgets")
 
 from harmonic_drive_qt.audio_setup_pane import AudioSetupPane
 from harmonic_drive_qt import project
+from harmonic_drive_qt.config_support import EDITABLE_SCHEMA
 from harmonic_drive_qt.qt_compat import QApplication, QLabel, QMessageBox, QGroupBox, QSizePolicy, QLocale, QDoubleSpinBox, QAbstractSpinBox
 from harmonic_drive_qt.styles import app_stylesheet
 from harmonic_drive_qt.styles import toggle_style
@@ -30,6 +31,12 @@ def test_detector_gui_auto_applies_and_reloads_saved_selection(tmp_path, monkeyp
                            in_dev_hostapi='ASIO', out_dev_hostapi='ASIO')
     for detector in DEFAULT_DETECTORS:
         config.remove_option('sweep', detector.enabled_key)
+    obsolete_keys = {
+        'retry_check_loopback_silence', 'retry_check_mic_silence',
+        'retry_check_psr', 'retry_check_thd', 'retry_check_stream_health',
+        'retry_psr_threshold', 'retry_thd_threshold',
+    }
+    config['sweep'].update({key: 'True' for key in obsolete_keys})
     config_file = tmp_path / 'config.ini'
     with config_file.open('w') as handle:
         config.write(handle)
@@ -45,10 +52,12 @@ def test_detector_gui_auto_applies_and_reloads_saved_selection(tmp_path, monkeyp
     pane = AudioSetupPane(backend, str(config_file))
     try:
         backend.load.reset_mock()
-        assert pane.detector_groups["Tom's detectors"].title() == "Tom's detectors"
-        assert pane.detector_groups["Tom's detectors"].parentWidget().title() == "Advanced sweep settings"
         assert pane.detector_groups["Experimental reference detector"].parentWidget().title() == "Advanced audio settings"
         assert "retry_check_stream_health" not in pane.detector_controls
+        assert not hasattr(pane, 'retry_psr')
+        assert not hasattr(pane, 'retry_thd')
+        schema_keys = {entry[0] for entry in EDITABLE_SCHEMA['sweep']}
+        assert obsolete_keys.isdisjoint(schema_keys)
         for detector in DEFAULT_DETECTORS:
             control = pane.detector_controls[detector.enabled_key]
             assert control.isChecked() == detector.default_enabled
@@ -57,14 +66,11 @@ def test_detector_gui_auto_applies_and_reloads_saved_selection(tmp_path, monkeyp
             control.setChecked(False)
             assert backend.load.call_count == before + 1
             assert loaded[-1].cap[detector.enabled_key] is False
-        for spin, key in [(pane.retry_psr, 'retry_psr_threshold'),
-                          (pane.retry_thd, 'retry_thd_threshold')]:
-            before = backend.load.call_count
-            spin.setValue(7.5)
-            assert backend.load.call_count == before
-            spin.editingFinished.emit()
-            assert backend.load.call_count == before + 1
-            assert loaded[-1].cap[key] == 7.5
+        saved = configparser.ConfigParser()
+        saved.read(config_file)
+        assert obsolete_keys.isdisjoint(saved.options('sweep'))
+        assert saved.getboolean('sweep', 'retry_check_loopback_reference') is False
+        assert obsolete_keys.isdisjoint(loaded[-1].cap)
         pane.max_retries.setValue(6)
         pane.max_retries.editingFinished.emit()
         assert loaded[-1].cap['max_capture_retries'] == 6
@@ -78,7 +84,8 @@ def test_detector_gui_auto_applies_and_reloads_saved_selection(tmp_path, monkeyp
     reopened = AudioSetupPane(backend, str(config_file))
     try:
         assert all(not control.isChecked() for control in reopened.detector_controls.values())
-        assert reopened.retry_psr.value() == reopened.retry_thd.value() == 7.5
+        assert not hasattr(reopened, 'retry_psr')
+        assert not hasattr(reopened, 'retry_thd')
         assert reopened.max_retries.value() == 6
         assert reopened.stop_on_capture_failure.isChecked()
     finally:

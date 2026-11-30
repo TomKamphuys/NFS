@@ -266,7 +266,7 @@ def test_project_activation_applies_timing_before_backend_reload(tmp_path):
         parser.read(config)
         assert parser.getint("sweep", "pre_sil_ms") == 700
         assert parser.getint("sweep", "post_sil_ms") == 900
-        assert parser.getboolean("sweep", "retry_check_stream_health")
+        assert not parser.has_option("sweep", "retry_check_stream_health")
     window.backend.reload_nfs.side_effect = check_config
     window.activate_project_context(folder, False)
     window.backend.reload_nfs.assert_called_once()

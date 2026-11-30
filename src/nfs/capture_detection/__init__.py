@@ -3,27 +3,11 @@
 from .base import (CaptureContext, CaptureDetector, CaptureIssue, DetectorSession,
                    DetectorPreparationCancelled, stream_health, find_issue, prepare_detectors, archive_detector_state)
 from .events import DetectorDecision, DetectorEvent
-from .loopback_gaps import loopback_gaps
-from .microphone_gaps import microphone_gaps
-from .quality import psr_quality, thd_quality
 from .loopback_reference import (loopback_reference, prepare_loopback_reference,
                                  archive_loopback_reference)
 
-# Order preserves the existing first-rejection behaviour. The GUI and config
-# loader use this same registry so every built-in detector has an enable switch.
+# The GUI and config loader use this same registry for configurable detectors.
 DEFAULT_DETECTORS = (
-    CaptureDetector("loopback_gaps", "raw", loopback_gaps, "retry_check_loopback_silence",
-                    "Check loopback silence",
-                    "Reject captures with silence gaps in the electrical loopback."),
-    CaptureDetector("microphone_gaps", "raw", microphone_gaps, "retry_check_mic_silence",
-                    "Check mic silence",
-                    "Reject captures with sudden energy drops in the microphone recording."),
-    CaptureDetector("psr_quality", "metrics", psr_quality, "retry_check_psr",
-                    "Check PSR quality",
-                    "Reject captures below the configured loopback marker PSR threshold."),
-    CaptureDetector("thd_quality", "metrics", thd_quality, "retry_check_thd",
-                    "Check THD distortion",
-                    "Reject captures above the configured THD threshold."),
     CaptureDetector("loopback_reference", "raw", loopback_reference, "retry_check_loopback_reference",
                     "Check golden loopback reference",
                     "Experimental: before each measurement set, capture three single-sweep sequences, "

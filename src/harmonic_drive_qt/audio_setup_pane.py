@@ -682,18 +682,6 @@ class AudioSetupPane(QWidget):
         self.stop_on_capture_failure.setToolTip(
             'On: stop the scan after a point fails all attempts. '
             'Off: mark that point as failed and continue to the next point.')
-        self.retry_psr = self._spin(_float_value(parser, "sweep", "retry_psr_threshold", 3.0), 0.1, 100, "", 1)
-        self.retry_psr.setFixedWidth(86)
-        self.retry_psr.setToolTip(
-            "Minimum PSR (Peak-to-Sidelobe Ratio) for the quality gate. "
-            "A lower PSR indicates poor loopback marker alignment, often caused by a dropout."
-        )
-        self.retry_thd = self._spin(_float_value(parser, "sweep", "retry_thd_threshold", 10.0), 0.1, 100, " %", 1)
-        self.retry_thd.setFixedWidth(86)
-        self.retry_thd.setToolTip(
-            "Maximum THD (Total Harmonic Distortion) percentage before retrying. "
-            "On a loopback setup, high THD indicates a transient problem such as clipping or mechanical anomaly."
-        )
         self.detector_controls = {}
         for detector in DEFAULT_DETECTORS:
             control = QCheckBox(detector.label)
@@ -754,23 +742,14 @@ class AudioSetupPane(QWidget):
             for index, detector in enumerate(members):
                 checks.addWidget(self.detector_controls[detector.enabled_key], index // 3, index % 3)
             frame_layout.addLayout(checks)
-            if group_name == "Tom's detectors":
-                thresholds = QHBoxLayout()
-                thresholds.addWidget(QLabel("PSR threshold"))
-                thresholds.addWidget(self.retry_psr)
-                thresholds.addWidget(QLabel("THD threshold"))
-                thresholds.addWidget(self.retry_thd)
-                thresholds.addStretch(1)
-                frame_layout.addLayout(thresholds)
-                adv.addWidget(frame, (len(fields) + 2) // 3, 0, 1, 6)
-                advanced_children.append(frame)
-            else:
-                description = QLabel("At the start of each measurement set, capture three single-sweep "
-                                     "sequences, verify agreement, and combine "
-                                     "them into a fixed median reference. Standalone and preview captures "
-                                     "do not use this detector.")
-                description.setWordWrap(True)
-                frame_layout.addWidget(description)
+            description = QLabel("At the start of each measurement set, capture three single-sweep "
+                                 "sequences, verify agreement, and combine "
+                                 "them into a fixed median reference. Standalone and preview captures "
+                                 "do not use this detector.")
+            description.setWordWrap(True)
+            frame_layout.addWidget(description)
+            adv.addWidget(frame, (len(fields) + 2) // 3, 0, 1, 6)
+            advanced_children.append(frame)
             self.detector_groups[group_name] = frame
         layout.addWidget(advanced)
         action_row = QHBoxLayout()
@@ -907,7 +886,7 @@ class AudioSetupPane(QWidget):
         commit_controls = [
             self.sweep_dur, self.num_sweeps,
             self.hpf_order, self.hpf_cap, self.pre_sil, self.post_sil, self.taper,
-            self.max_retries, self.retry_psr, self.retry_thd,
+            self.max_retries,
         ]
         for control in immediate_controls:
             if isinstance(control, QComboBox):
@@ -1153,8 +1132,6 @@ class AudioSetupPane(QWidget):
             ("sweep", "h3_test_db"): _normalize_decimal_text(self.h3.text()),
             ("sweep", "max_capture_retries"): int(self.max_retries.value()),
             ('sweep', 'stop_on_capture_failure'): self.stop_on_capture_failure.isChecked(),
-            ("sweep", "retry_psr_threshold"): self.retry_psr.value(),
-            ("sweep", "retry_thd_threshold"): self.retry_thd.value(),
             **{("sweep", key): control.isChecked()
                for key, control in self.detector_controls.items()},
         }
