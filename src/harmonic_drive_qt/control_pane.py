@@ -56,6 +56,7 @@ def _config_bool(config_file: str, section: str, key: str, fallback: bool) -> bo
 
 class ControlPane(QWidget):
     progress_event = Signal(dict)
+    detector_event = Signal(object)
     measurement_saved = Signal()
 
     def __init__(
@@ -71,6 +72,7 @@ class ControlPane(QWidget):
         self.sine_running = False
         self.home_ok = False
         self.grid_readout_points: list[dict[str, float]] = []
+        self._recapture_readout_points = None
         self._jog_buttons: list[QPushButton] = []
         self._control_buttons: list[QPushButton] = []
         self._jog_in_progress = False
@@ -81,6 +83,8 @@ class ControlPane(QWidget):
         self._homing_glow_phase: float = 0.0
         self._homing_glow_timer: QTimer | None = None
         self.progress_event.connect(self._apply_progress_event)
+        self._detector_dialog = None
+        self.detector_event.connect(self._show_detector_event)
         self._build_ui()
 
         self.position_timer = QTimer(self)
@@ -89,7 +93,7 @@ class ControlPane(QWidget):
         self.position_timer.start()
 
         self.progress_timer = QTimer(self)
-        self.progress_timer.setInterval(500)
+        self.progress_timer.setInterval(200)
         self.progress_timer.timeout.connect(self.refresh_progress)
         self.progress_timer.start()
 
@@ -630,6 +634,7 @@ class ControlPane(QWidget):
                 project.sanitize_project_name(title),
                 lambda event: self.progress_event.emit(event),
                 overwrite=overwrite,
+                detector_callback=self.detector_event.emit,
             )
         self.refresh_progress()
 
@@ -713,14 +718,23 @@ class ControlPane(QWidget):
         self.backend.set_project_dir(saved_dir)
 
     def _load_grid_readout_points(self) -> None:
+        if self._recapture_readout_points is not None:
+            self.grid_readout_points = self._recapture_readout_points
+            return
         if self.grid_readout_points:
             return
         self._reload_grid_readout_points()
 
     def refresh_grid_readout(self, current_index: int = 0) -> None:
+        self._recapture_readout_points = None
         self.grid_readout_points = []
         self._reload_grid_readout_points()
         self._update_grid_readout(current_index)
+
+    def set_recapture_points(self, points) -> None:
+        self._recapture_readout_points = [dict(r=p['r'], p=p['phi'], z=p['z']) for p in points]
+        self.grid_readout_points = self._recapture_readout_points
+        self._update_grid_readout(0)
 
     def _reload_grid_readout_points(self) -> None:
         path = project.get_project_dir() / str(project.get_grid_filename())
@@ -728,6 +742,19 @@ class ControlPane(QWidget):
             grid_vars = project.get_project_data().get("grid_vars")
             if isinstance(grid_vars, dict) and grid_vars.get("output_filename"):
                 path = project.get_project_dir() / str(grid_vars["output_filename"])
+        if not path.exists():
+            # Check for a user-supplied CSV filename in config (FileMeasurementPoints)
+            try:
+                parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
+                parser.read(self.backend.config_file)
+                if parser.has_section("motion_manager") and parser.has_option("motion_manager", "filename"):
+                    filename = parser.get("motion_manager", "filename").strip()
+                    if filename:
+                        user_path = Path(filename)
+                        if user_path.exists():
+                            path = user_path
+            except Exception:
+                pass
         if not path.exists():
             self.grid_readout_points = []
             return
@@ -815,6 +842,12 @@ class ControlPane(QWidget):
         labels["Z"].setText(value("z"))
         labels["STATE"].setText(str(state).split(".")[-1] if state is not None else "--")
 
+    def _show_detector_event(self, event):
+        if self._detector_dialog is None:
+            from .detector_dialog import DetectorDialog
+            self._detector_dialog = DetectorDialog(self.backend.stop_measurement_set, self.window())
+        self._detector_dialog.present(event)
+
     def refresh_progress(self) -> None:
         self._apply_progress_event(self.backend.get_measurement_progress())
         if self.backend.is_measurement_set_paused():
@@ -832,15 +865,22 @@ class ControlPane(QWidget):
         self.measurement_start.setIconSize(QSize(18, 18))
 
     def _apply_progress_event(self, event: dict) -> None:
+        if event.get('recapture') and event.get('points') is not None:
+            self.set_recapture_points(event['points'])
+        elif event.get('status') == 'started' and self._recapture_readout_points is not None:
+            self.refresh_grid_readout()
+        if event.get('status') in ('finished', 'failed', 'error') and self._detector_dialog is not None:
+            self._detector_dialog.dismiss()
         current = int(event.get("current") or 0)
         total = int(event.get("total") or 0)
         status = str(event.get("status") or "ready")
         error_text = str(event.get("error") or "")
-        has_error = status in ("failed", "error") or bool(error_text)
+        # A single point failure (point_failed) is not a set-level failure
+        has_error = status in ("failed", "error") or (bool(error_text) and status != "point_failed")
 
         if has_error:
             label_status = "Failed"
-        elif status == "finished" and total > 0 and current >= total:
+        elif status == "finished" and total > 0 and current >= total and not event.get('stopped_early'):
             label_status = "Complete"
         elif status == "finished":
             label_status = "Stopped"
@@ -891,8 +931,8 @@ class ControlPane(QWidget):
             "<tr style='color:#64748b; font-size:12px; font-weight:800;'>"
             "<td style='width:18px; padding:0 4px 4px 0; text-align:center;'></td>"
             "<td style='padding:0 8px 4px 0;'>Point</td>"
-            "<td style='padding:0 12px 4px 0; text-align:right;'>Radius</td>"
             "<td style='padding:0 12px 4px 0; text-align:right;'>Phi</td>"
+            "<td style='padding:0 12px 4px 0; text-align:right;'>Radius</td>"
             "<td style='padding:0 2px 4px 0; text-align:right;'>Height</td>"
             "</tr>"
         ]
@@ -911,8 +951,8 @@ class ControlPane(QWidget):
                     f"<tr style='{style}'>"
                     f"<td style='width:18px; padding:3px 4px 3px 0; text-align:center; color:#2563eb;'>{marker}</td>"
                     f"<td style='padding:3px 8px 3px 0;'>{label}</td>"
-                    f"<td style='padding:3px 12px 3px 0; text-align:right;'>{point['r']:7.1f} mm</td>"
                     f"<td style='padding:3px 12px 3px 0; text-align:right;'>{point['p']:7.1f}&deg;</td>"
+                    f"<td style='padding:3px 12px 3px 0; text-align:right;'>{point['r']:7.1f} mm</td>"
                     f"<td style='padding:3px 2px 3px 0; text-align:right;'>{point['z']:7.1f} mm</td>"
                     "</tr>"
                 )

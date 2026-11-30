@@ -1,4 +1,6 @@
 import os
+import configparser
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -8,13 +10,88 @@ pytest.importorskip("PySide6.QtWidgets")
 
 from harmonic_drive_qt.audio_setup_pane import AudioSetupPane
 from harmonic_drive_qt import project
+from harmonic_drive_qt.config_support import EDITABLE_SCHEMA
 from harmonic_drive_qt.qt_compat import QApplication, QLabel, QMessageBox, QGroupBox, QSizePolicy, QLocale, QDoubleSpinBox, QAbstractSpinBox
 from harmonic_drive_qt.styles import app_stylesheet
 from harmonic_drive_qt.styles import toggle_style
+from nfs.audio_factory import AudioFactory
+from nfs.capture_detection import DEFAULT_DETECTORS
 
 
 def _app():
     return QApplication.instance() or QApplication([])
+
+
+def test_detector_gui_auto_applies_and_reloads_saved_selection(tmp_path, monkeypatch):
+    _app()
+    config = configparser.ConfigParser()
+    config.read(Path(__file__).resolve().parents[1] / 'config_default.ini')
+    config['audio'].update(mode='mock_interface', in_dev='1', out_dev='2',
+                           in_dev_name='', out_dev_name='',
+                           in_dev_hostapi='ASIO', out_dev_hostapi='ASIO')
+    for detector in DEFAULT_DETECTORS:
+        config.remove_option('sweep', detector.enabled_key)
+    obsolete_keys = {
+        'retry_check_loopback_silence', 'retry_check_mic_silence',
+        'retry_check_psr', 'retry_check_thd', 'retry_check_stream_health',
+        'retry_psr_threshold', 'retry_thd_threshold',
+    }
+    config['sweep'].update({key: 'True' for key in obsolete_keys})
+    config_file = tmp_path / 'config.ini'
+    with config_file.open('w') as handle:
+        config.write(handle)
+    backend = Mock()
+    backend.get_audio_devices.return_value = {
+        1: {'name': 'Input', 'hostapi': 'ASIO', 'input_channels': [0, 1], 'output_channels': []},
+        2: {'name': 'Output', 'hostapi': 'ASIO', 'input_channels': [], 'output_channels': [0, 1]},
+    }
+    backend.get_audio_sample_rates.return_value = [48000]
+    loaded = []
+    backend.load.side_effect = lambda: loaded.append(AudioFactory.create(str(config_file)))
+    monkeypatch.setattr(project, 'update_audio_setup', Mock())
+    pane = AudioSetupPane(backend, str(config_file))
+    try:
+        backend.load.reset_mock()
+        assert pane.detector_groups["Experimental reference detector"].parentWidget().title() == "Advanced audio settings"
+        assert "retry_check_stream_health" not in pane.detector_controls
+        assert not hasattr(pane, 'retry_psr')
+        assert not hasattr(pane, 'retry_thd')
+        schema_keys = {entry[0] for entry in EDITABLE_SCHEMA['sweep']}
+        assert obsolete_keys.isdisjoint(schema_keys)
+        for detector in DEFAULT_DETECTORS:
+            control = pane.detector_controls[detector.enabled_key]
+            assert control.isChecked() == detector.default_enabled
+            control.setChecked(True)
+            before = backend.load.call_count
+            control.setChecked(False)
+            assert backend.load.call_count == before + 1
+            assert loaded[-1].cap[detector.enabled_key] is False
+        saved = configparser.ConfigParser()
+        saved.read(config_file)
+        assert obsolete_keys.isdisjoint(saved.options('sweep'))
+        assert saved.getboolean('sweep', 'retry_check_loopback_reference') is False
+        assert obsolete_keys.isdisjoint(loaded[-1].cap)
+        pane.max_retries.setValue(6)
+        pane.max_retries.editingFinished.emit()
+        assert loaded[-1].cap['max_capture_retries'] == 6
+        assert not pane.stop_on_capture_failure.isChecked()
+        pane.stop_on_capture_failure.setChecked(True)
+        assert loaded[-1].cap['stop_on_capture_failure'] is True
+    finally:
+        pane.auto_apply_timer.stop()
+        pane.cal_timer.stop()
+        pane.deleteLater()
+    reopened = AudioSetupPane(backend, str(config_file))
+    try:
+        assert all(not control.isChecked() for control in reopened.detector_controls.values())
+        assert not hasattr(reopened, 'retry_psr')
+        assert not hasattr(reopened, 'retry_thd')
+        assert reopened.max_retries.value() == 6
+        assert reopened.stop_on_capture_failure.isChecked()
+    finally:
+        reopened.auto_apply_timer.stop()
+        reopened.cal_timer.stop()
+        reopened.deleteLater()
 
 
 def test_pyside_double_spin_box_accepts_dot_and_comma_regardless_locale():
@@ -49,7 +126,6 @@ def test_plain_audio_combos_use_content_sizing_without_custom_popup(tmp_path, mo
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_hostapi = ASIO\n"
         "out_dev_hostapi = ASIO\n"
@@ -142,7 +218,6 @@ def test_audio_pane_saves_comma_decimal_text_fields_as_dot_decimals(tmp_path, mo
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_hostapi = ASIO\n"
         "out_dev_hostapi = ASIO\n"
@@ -203,7 +278,6 @@ def test_audio_spin_edits_save_only_after_editing_finished(tmp_path, monkeypatch
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_hostapi = ASIO\n"
         "out_dev_hostapi = ASIO\n"
@@ -245,14 +319,6 @@ def test_audio_spin_edits_save_only_after_editing_finished(tmp_path, monkeypatch
 
         assert "sweep_dur_s = 2.0" in config_file.read_text(encoding="utf-8")
         backend.load.assert_called_once()
-
-        pane.blocksize.setValue(0)
-        assert pane.blocksize.value() == 0
-        assert pane.blocksize.specialValueText() == "Automatic"
-        pane.blocksize.editingFinished.emit()
-
-        assert "blocksize = 0" in config_file.read_text(encoding="utf-8")
-        assert backend.load.call_count == 2
     finally:
         pane.auto_apply_timer.stop()
         pane.cal_timer.stop()
@@ -271,7 +337,6 @@ def test_output_level_spin_arrows_save_without_reload_and_update_running_sine(tm
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_hostapi = ASIO\n"
         "out_dev_hostapi = ASIO\n"
@@ -335,7 +400,6 @@ def test_audio_pane_prefers_saved_name_and_hostapi_over_stale_id(tmp_path, monke
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_name = RME Interface\n"
         "in_dev_hostapi = ASIO\n"
@@ -473,7 +537,6 @@ def test_audio_pane_resets_channels_to_first_then_second_on_api_change(tmp_path,
         "out_ch_spkr = 1\n"
         "out_ch_ref = 0\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_name = Direct Device\n"
         "in_dev_hostapi = Windows DirectSound\n"
@@ -544,7 +607,6 @@ def test_audio_pane_prefers_48khz_when_api_changes(tmp_path, monkeypatch):
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 96000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_name = Direct Device\n"
         "in_dev_hostapi = Windows DirectSound\n"
@@ -611,7 +673,6 @@ def test_disabled_protection_hpf_shows_500hz_default_and_saves_when_enabled(tmp_
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_name = ASIO Device\n"
         "in_dev_hostapi = ASIO\n"
@@ -694,7 +755,6 @@ def test_audio_pane_updates_config_and_project_memory_without_project_json(tmp_p
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_hostapi = ASIO\n"
         "out_dev_hostapi = ASIO\n"
@@ -784,7 +844,6 @@ def test_audio_auto_apply_does_not_overwrite_saved_calibration(tmp_path, monkeyp
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_hostapi = ASIO\n"
         "out_dev_hostapi = ASIO\n"
@@ -853,7 +912,6 @@ def test_audio_pane_loads_saved_calibration_fields_without_live_mic_level(tmp_pa
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_hostapi = ASIO\n"
         "out_dev_hostapi = ASIO\n"
@@ -930,7 +988,6 @@ def test_spl_calibration_weighting_selector_changes_meter_source_and_label(tmp_p
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_hostapi = ASIO\n"
         "out_dev_hostapi = ASIO\n"
@@ -1016,7 +1073,6 @@ def test_save_spl_calibration_can_create_missing_project_json_after_prompt(tmp_p
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_hostapi = ASIO\n"
         "out_dev_hostapi = ASIO\n"
@@ -1091,7 +1147,6 @@ def test_voltage_calibration_can_save_output_only_then_input_spl(tmp_path, monke
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
         "fs = 48000\n"
-        "blocksize = 2048\n"
         "wasapi_exclusive = False\n"
         "in_dev_hostapi = ASIO\n"
         "out_dev_hostapi = ASIO\n"

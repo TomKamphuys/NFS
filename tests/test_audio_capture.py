@@ -1,8 +1,15 @@
+import nfs.audio_capture as capture_io
 """Capture/DSP regressions using synthetic signals; no real hardware is opened."""
 
+from dataclasses import replace
+from types import SimpleNamespace
+
 import configparser
+import importlib
 import json
 import shutil
+import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
@@ -11,12 +18,75 @@ import soundfile as sf
 from scipy import signal
 
 import nfs.audio as audio
+from nfs.capture_detection import CaptureContext, CaptureDetector, CaptureIssue, stream_health
 from nfs.audio import AlignmentEngine, MarkerGenerator, SweepGenerator, DeconvolutionEngine, HarmonicInjector, DSPUtils
-from nfs.audio import AudioFactory, SINE_RMS_FROM_PEAK
+from nfs.audio import SINE_RMS_FROM_PEAK
+from nfs.audio_factory import AudioFactory
 from nfs.datatypes import CylindricalPosition
 from nfs.nfs import NearFieldScanner
 
 FS = 48000
+
+
+@pytest.mark.parametrize('operation', ['sweep', 'finite_sine', 'continuous_sine'])
+def test_live_meter_always_active(monkeypatch, operation):
+    engine = make_engine()
+    monkeypatch.setattr(engine.capture_engine, '_get_api_name', lambda dev: 'MME')
+    meter = Mock()
+    factory = Mock(return_value=meter)
+    monkeypatch.setattr(capture_io, '_AudioMeterWorker', factory)
+    prepared = engine._prepare_sweep()
+    mic, loop = ideal_capture(prepared)
+    count = len(mic) if operation == 'sweep' else 480
+    inputs = np.column_stack((loop[:count], mic[:count]))
+    outputs = np.full((count, 2), np.nan, dtype=np.float32)
+    closed = []
+
+    class Stream:
+        def __init__(self, **kwargs):
+            self.callback = kwargs['callback']
+            self.samplerate = FS
+            self.latency = (0.01, 0.02)
+
+        def start(self):
+            self.callback(inputs, outputs, count, None, 'Input Overflow')
+
+        def stop(self):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+        def __enter__(self):
+            self.start()
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    monkeypatch.setitem(sys.modules, 'sounddevice', None)
+    monkeypatch.setattr(capture_io, 'sd', SimpleNamespace(Stream=Stream))
+    if operation == 'sweep':
+        result = engine._run_sweep()
+        np.testing.assert_array_equal(result['raw_recordings'][0], loop)
+        np.testing.assert_array_equal(result['raw_recordings'][1], mic)
+        np.testing.assert_array_equal(outputs[:, engine.hw['ch_out_spkr']], prepared['tx_speaker'])
+        np.testing.assert_array_equal(outputs[:, engine.hw['ch_out_ref']], prepared['tx_loop'])
+        assert result['capture_metadata']['stream_status'] == [
+            {'sample': 0, 'status': 'Input Overflow'}]
+        assert stream_health(CaptureContext(result, engine.hw["fs"], engine.cap)) is not None
+    else:
+        engine.play_sine(1000, -12, None if operation == 'continuous_sine' else 0.01)
+        engine.stop_sine()
+        expected = (np.sin(2 * np.pi * 1000 * np.arange(count) / FS)
+                    * audio.DSPUtils.db_to_lin(-12)).astype(np.float32)
+        for channel in range(2):
+            np.testing.assert_allclose(outputs[:, channel], expected, atol=1e-7)
+    assert closed == [True]
+    factory.assert_called_once_with(FS)
+    meter.start.assert_called_once()
+    meter.submit.assert_called_once()
+    meter.stop.assert_called_once()
 
 
 # Capture sequence and exact replay
@@ -31,7 +101,7 @@ def make_engine(first=False, injected=False):
         ch_out_spkr=1,
         ch_out_ref=0,
         fs=fs,
-        blocksize=256,
+        blocksize=0,
         wasapi_exclusive=False,
     )
     cap = dict(
@@ -43,6 +113,8 @@ def make_engine(first=False, injected=False):
         post_sil_ms=100,
         debug_saves=True,
         naming_convention="dimitri",
+        max_capture_retries=3,
+        retry_check_stream_health=False,
     )
     return audio.Audio(
         hw,
@@ -60,9 +132,11 @@ def ideal_capture(prepared, delays=(80, 83, 79), acoustic_delay=23):
     loop = np.zeros_like(mic)
     for start, delay in zip(timing["playback_marker_starts"], delays):
         count = timing["slot_samples"]
-        loop[start + delay : start + delay + count] = prepared["tx_loop"][start : start + count]
+        count_loop = min(count, len(loop) - start - delay)
+        loop[start + delay : start + delay + count_loop] = prepared["tx_loop"][start : start + count_loop]
         a = start + delay + acoustic_delay
-        mic[a : a + count] = prepared["tx_speaker"][start : start + count]
+        count_mic = min(count, len(mic) - a)
+        mic[a : a + count_mic] = prepared["tx_speaker"][start : start + count_mic]
     return (mic, loop)
 
 def test_speaker_silent_during_markers_and_common_sweep_timing():
@@ -94,13 +168,11 @@ def test_alignment_handles_marker_offset_and_preserves_acoustic_delay(first, del
     for row, start, delay in zip(positions, p["timing"]["playback_marker_starts"], delays):
         assert row["marker_start_sample"] == start + delay
         assert row["sweep_start_sample"] == start + delay + p["timing"]["sweep_offset_samples"]
-    expected = np.pad(p["speaker_sweep"], (23, p["timing"]["capture_tail_samples"] - 23))
+    expected = np.pad(p["speaker_sweep"], (23, r["capture_metadata"]["capture_tail_samples"] - 23))
     np.testing.assert_allclose(r["rx_mic_conditioned"], expected, atol=3e-08, rtol=0)
-    expected_loop = np.pad(p["reference_sweep"], (0, p["timing"]["capture_tail_samples"]))
-    if delays == (80, 83, 79):
-        # The third marker arrives four samples early relative to repeat 2.
-        # The full un-faded reference tail faithfully retains those samples.
-        expected_loop[-4:] = p["marker"][:4] / 3
+    expected_loop = np.pad(p["reference_sweep"], (0, r["capture_metadata"]["capture_tail_samples"]))
+    # The shorter common tail now ends before the next repeat's marker, even
+    # when marker timing drifts by a few samples between repeats.
     np.testing.assert_allclose(r["rx_loop_aligned"], expected_loop, atol=3e-08, rtol=0)
     _, ir = e.deconv_engine.process_ir(r["rx_mic_conditioned"], r["inv_sweep"], inverse_origin_sample=r["capture_metadata"]["inverse_origin_sample"], sweep_samples=r["capture_metadata"]["sweep_samples"])
     assert np.argmax(abs(ir)) == audio._LINEAR_IR_ORIGIN_SAMPLE + 23
@@ -141,6 +213,9 @@ def test_debug_archive_reconstructs_exact_ir(monkeypatch, tmp_path):
     np.testing.assert_array_equal(stored, np.column_stack((loop, mic)))
     assert not list(debug.glob('*_capture_log.json'))
     meta = exported['capture_metadata']
+    sidecar = json.loads((debug / f"{base}_capture.json").read_text(encoding='utf-8'))
+    assert sidecar['reference_file'] == meta['reference_file']
+    assert sidecar['aligned_repeats'] == meta['aligned_repeats']
     assert meta["raw_capture_channels"] == ["electrical_loopback", "microphone"]
     reference = np.load(debug / meta["reference_file"])
     np.testing.assert_array_equal(reference["inverse"], result["inv_sweep"])
@@ -188,7 +263,8 @@ def test_reference_archive_supports_fresh_marker_alignment(monkeypatch, tmp_path
             data[:, 1], data[:, 0], saved['marker'], layout['pre_samples'],
             layout['slot_samples'], layout['sweep_samples'],
             sweep_offset_samples=layout['sweep_offset_samples'],
-            capture_tail_samples=layout['capture_tail_samples'])
+            capture_tail_samples=layout['capture_tail_samples'],
+            allow_short_tail=layout.get('flush_samples') == 0)
         _, regenerated = DeconvolutionEngine(fs).process_ir(
             averaged, saved['inverse'],
             inverse_origin_sample=layout['inverse_origin_sample'],
@@ -326,8 +402,9 @@ def test_post_interval_is_retained_once_without_an_extra_wait(post_ms):
     p = e._prepare_sweep()
     t = p['timing']
     post = round(post_ms * 48)
-    assert t['capture_tail_samples'] == t['post_samples'] == t['flush_samples'] == post
-    assert t['total_samples'] == t['pre_samples'] + e.cap['num_sweeps'] * t['slot_samples'] + post
+    assert t['capture_tail_samples'] == t['post_samples'] == post
+    assert t['flush_samples'] == 0
+    assert t['total_samples'] == t['pre_samples'] + e.cap['num_sweeps'] * t['slot_samples']
     assert t['slot_samples'] == t['sweep_offset_samples'] + t['sweep_samples'] + post
     for a in t['playback_marker_starts']:
         end = a + t['sweep_offset_samples'] + t['sweep_samples']
@@ -340,6 +417,34 @@ def test_post_interval_is_retained_once_without_an_extra_wait(post_ms):
         expected = DSPUtils.hann_fade(expected, min(10,post_ms),48000,side='out')
     np.testing.assert_allclose(result['rx_mic_conditioned'],expected,atol=3e-8,rtol=0)
     assert len(result['rx_mic_conditioned']) == t['sweep_samples'] + post
+
+
+def test_single_sweep_duration_and_tail_include_latency_once():
+    engine = make_engine()
+    engine.cap.update(num_sweeps=1, pre_sil_ms=200, post_sil_ms=500)
+    engine.alignment_engine.num_sweeps = 1
+    plan = engine._prepare_sweep()
+    timing = plan['timing']
+    assert timing['total_samples'] / engine.hw['fs'] == pytest.approx(2.32)
+    assert engine._capture_duration_s() == pytest.approx(2.32)
+    latency = round(.086 * engine.hw['fs'])
+    mic, loop = ideal_capture(plan, delays=(latency,), acoustic_delay=23)
+    capture = engine._finish_sweep(plan, mic, loop)
+    metadata = capture['capture_metadata']
+    assert metadata['requested_tail_samples'] == round(.5 * engine.hw['fs'])
+    assert metadata['capture_tail_samples'] == round(.414 * engine.hw['fs'])
+    assert len(capture['rx_mic_conditioned']) == timing['sweep_samples'] + metadata['capture_tail_samples']
+    assert metadata['aligned_repeats'][0]['sweep_start_sample'] == timing['pre_samples'] + latency + timing['sweep_offset_samples']
+
+
+def test_latency_exceeding_post_silence_rejects_incomplete_sweep():
+    engine = make_engine()
+    engine.cap.update(num_sweeps=1, post_sil_ms=5)
+    engine.alignment_engine.num_sweeps = 1
+    plan = engine._prepare_sweep()
+    mic, loop = ideal_capture(plan, delays=(round(.02 * engine.hw['fs']),))
+    with pytest.raises(audio.CaptureAlignmentError, match='fully recorded'):
+        engine._finish_sweep(plan, mic, loop)
 
 @pytest.mark.parametrize('post_ms,last_echo', [(500,.45), (2000,1.8)])
 def test_room_echoes_survive_capture_deconvolution_and_export(post_ms,last_echo,monkeypatch):
@@ -375,7 +480,7 @@ def test_missing_final_decay_samples_are_rejected(channel):
     p = e._prepare_sweep()
     mic,loop = ideal_capture(p,delays=(80,80,80))
     t = p['timing']
-    end = t['playback_marker_starts'][-1]+80+t['sweep_offset_samples']+t['sweep_samples']+t['post_samples']
+    end = t['total_samples']
     if channel == 'mic':
         mic = mic[:end-1]
     else:
@@ -505,7 +610,6 @@ def mock_config(tmp_path):
         "in_ch_loop": "0",
         "out_ch_spkr": "0",
         "out_ch_ref": "1",
-        "blocksize": "1024",
         "wasapi_exclusive": "False",
     }
     config["sweep"] = {
@@ -552,3 +656,845 @@ def test_invalid_inverse_timing_rejected(kw):
     with pytest.raises(ValueError):
         DeconvolutionEngine(48000).process_ir(np.ones(1000), np.ones(1000), **kw)
 
+
+# Dropout detection helpers and retry loop
+
+def test_check_stream_health_detects_underflow(monkeypatch):
+    log = Mock()
+    monkeypatch.setattr(importlib.import_module(stream_health.__module__), 'logger', log)
+    e = make_engine()
+    e.cap['max_capture_retries'] = 3
+    result = {
+        'capture_metadata': {
+            'stream_status': [
+                {'sample': 1000, 'status': 'InputUnderflow'},
+            ]
+        },
+        'raw_recordings': (np.ones(1000), np.ones(1000)),
+    }
+    assert stream_health(CaptureContext(result, e.hw["fs"], e.cap)) is not None
+    message = log.warning.call_args.args[0]
+    assert 'InputUnderflow' in message
+    assert 'sample 1000' in message
+
+
+def test_check_stream_health_detects_overflow():
+    e = make_engine()
+    e.cap['max_capture_retries'] = 3
+    result = {
+        'capture_metadata': {
+            'stream_status': [
+                {'sample': 2000, 'status': 'OutputOverflow'},
+            ]
+        },
+        'raw_recordings': (np.ones(1000), np.ones(1000)),
+    }
+    assert stream_health(CaptureContext(result, e.hw["fs"], e.cap)) is not None
+
+
+def test_check_stream_health_clean_when_no_flags():
+    e = make_engine()
+    e.cap['max_capture_retries'] = 3
+    result = {
+        'capture_metadata': {
+            'stream_status': []
+        },
+        'raw_recordings': (np.ones(1000), np.ones(1000)),
+    }
+    assert stream_health(CaptureContext(result, e.hw["fs"], e.cap)) is None
+
+
+def test_check_stream_health_clean_when_empty_status():
+    e = make_engine()
+    e.cap['max_capture_retries'] = 3
+    result = {
+        'capture_metadata': {},
+        'raw_recordings': (np.ones(1000), np.ones(1000)),
+    }
+    assert stream_health(CaptureContext(result, e.hw["fs"], e.cap)) is None
+
+
+def test_unreliable_marker_logs_search_and_loopback_levels(monkeypatch):
+    log = Mock()
+    monkeypatch.setattr(importlib.import_module(AlignmentEngine.__module__), 'logger', log)
+    e = make_engine()
+    marker = np.ones(16, dtype=np.float32)
+
+    with pytest.raises(RuntimeError, match='normalised correlation 0.000'):
+        e.alignment_engine._matched_filter_detect(
+            np.zeros(128, dtype=np.float32), marker,
+            search_start=5, search_end=64, normalize=True,
+        )
+
+    message = log.warning.call_args.args[0]
+    assert 'normalized_correlation=0.000' in message
+    assert 'candidate_sample=' in message
+    assert 'search_range=[5, 64]' in message
+    assert 'loopback_peak=0' in message
+    assert 'loopback_rms=0' in message
+
+
+def test_retry_loop_succeeds_on_clean_capture(monkeypatch):
+    e = make_engine()
+    e.cap['max_capture_retries'] = 3
+    p = e._prepare_sweep()
+    mic, loop = ideal_capture(p)
+    result = e._finish_sweep(p, mic, loop)
+    call_count = [0]
+
+    def mock_run_sweep():
+        call_count[0] += 1
+        return result
+
+    monkeypatch.setattr(e, '_run_sweep', mock_run_sweep)
+    exported = e.measure_ir(CylindricalPosition(100, 0, 0), save=False)
+    assert call_count[0] == 1
+    assert exported['ir_linear'] is not None
+    assert 'error' not in exported
+
+
+def test_retry_loop_retries_on_stream_health_failure(monkeypatch):
+    e = make_engine()
+    e.cap['max_capture_retries'] = 3
+    p = e._prepare_sweep()
+    mic, loop = ideal_capture(p)
+    result = e._finish_sweep(p, mic, loop)
+    call_count = [0]
+
+    def mock_run_sweep():
+        call_count[0] += 1
+        if call_count[0] < 2:
+            # First attempt has underflow
+            return {
+                'capture_metadata': {
+                    'stream_status': [{'sample': 100, 'status': 'InputUnderflow'}],
+                    'sweep_samples': p['timing']['sweep_samples'],
+                },
+                'raw_recordings': (np.ones(1000), np.ones(1000)),
+            }
+        return result
+
+    monkeypatch.setattr(e, '_run_sweep', mock_run_sweep)
+    exported = e.measure_ir(CylindricalPosition(100, 0, 0), save=False)
+    assert call_count[0] == 2
+    assert exported['ir_linear'] is not None
+    assert 'error' not in exported
+
+
+def test_retry_loop_exhausts_retries_and_returns_failure(monkeypatch):
+    e = make_engine()
+    e.cap['max_capture_retries'] = 3
+    call_count = [0]
+
+    def mock_run_sweep():
+        call_count[0] += 1
+        return {
+            'capture_metadata': {
+                'stream_status': [{'sample': 100, 'status': 'InputUnderflow'}],
+                'sweep_samples': 1000,
+            },
+            'raw_recordings': (np.ones(1000), np.ones(1000)),
+        }
+
+    monkeypatch.setattr(e, '_run_sweep', mock_run_sweep)
+    exported = e.measure_ir(CylindricalPosition(100, 0, 0), save=False)
+    assert call_count[0] == 3
+    assert exported['ir_linear'] is None
+    assert 'error' in exported
+    assert 'after 3 attempts' in exported['error'].lower()
+    assert 'inputunderflow at sample 100' in exported['error'].lower()
+
+
+def test_capture_logs_sweep_exception_and_propagates(tmp_path, monkeypatch):
+    e = make_engine()
+    log = Mock()
+    monkeypatch.setattr(audio, 'logger', log)
+
+    def fail_sweep():
+        raise RuntimeError('marker alignment failed')
+
+    monkeypatch.setattr(e, '_run_sweep', fail_sweep)
+    with pytest.raises(RuntimeError, match='marker alignment failed'):
+        e.capture_ir(tmp_path / 'measurement_ir.wav', tmp_path / 'measurement_dist.wav', save=False)
+
+    message = log.exception.call_args.args[0]
+    assert 'measurement_ir.wav' in message
+    assert 'attempt 1/3' in message
+
+
+def test_alignment_failure_retains_current_capture_context():
+    e = make_engine()
+    prepared = e._prepare_sweep()
+    rec_mic = np.linspace(-0.25, 0.25, prepared['timing']['total_samples'], dtype=np.float32)
+    rec_loop = np.linspace(0.5, -0.5, prepared['timing']['total_samples'], dtype=np.float32)
+
+    with pytest.raises(audio.CaptureAlignmentError) as failure:
+        e._finish_sweep(prepared, rec_mic, rec_loop)
+
+    context = failure.value.capture_context
+    np.testing.assert_array_equal(context['raw_recordings'][0], rec_loop)
+    np.testing.assert_array_equal(context['raw_recordings'][1], rec_mic)
+    for key in ('fundamental', 'inverse', 'speaker_sweep', 'loopback_sweep', 'marker'):
+        np.testing.assert_array_equal(context['digital_reference'][key], {
+            'fundamental': prepared['fundamental'],
+            'inverse': prepared['inverse'],
+            'speaker_sweep': prepared['speaker_sweep'],
+            'loopback_sweep': prepared['reference_sweep'],
+            'marker': prepared['marker'],
+        }[key])
+    metadata = context['capture_metadata']
+    assert metadata['playback_marker_starts'] == prepared['timing']['playback_marker_starts']
+    assert metadata['aligned_repeats'] == []
+
+
+def test_capture_retries_alignment_error_then_returns_success(tmp_path, monkeypatch):
+    e = make_engine()
+    prepared = e._prepare_sweep()
+    mic, loop = ideal_capture(prepared)
+    success = e._finish_sweep(prepared, mic, loop)
+    calls = []
+
+    def run_sweep():
+        calls.append(True)
+        if len(calls) == 1:
+            raise audio.CaptureAlignmentError('later marker was not found')
+        return success
+
+    monkeypatch.setattr(e, '_run_sweep', run_sweep)
+    monkeypatch.setattr(e, '_process_capture', lambda result: (np.zeros(1), np.zeros(1)))
+    monkeypatch.setattr(e.verifier, 'calculate_metrics', lambda *args, **kwargs: {
+        'psr': 5.0,
+        'snr_db': 0.0,
+        'thd_pct': 0.0,
+        'psr_db': 0.0,
+        'psr_reference_db': 0.0,
+        'alignment_score_10': 0.0,
+    })
+
+    result = e.capture_ir(tmp_path / 'measurement_ir.wav', tmp_path / 'measurement_dist.wav', save=False)
+
+    assert len(calls) == 2
+    assert result['ir_linear'] is not None
+    assert result['retries'] == 1
+
+
+def test_capture_alignment_exhaustion_reports_reason_and_attempt_count(tmp_path, monkeypatch):
+    e = make_engine()
+    e.cap['max_capture_retries'] = 2
+    calls = []
+
+    def fail_alignment():
+        calls.append(True)
+        raise audio.CaptureAlignmentError('later marker was not found')
+
+    monkeypatch.setattr(e, '_run_sweep', fail_alignment)
+
+    result = e.capture_ir(tmp_path / 'measurement_ir.wav', tmp_path / 'measurement_dist.wav', save=False)
+
+    assert len(calls) == 2
+    assert result['ir_linear'] is None
+    assert 'after 2 attempts' in result['error']
+    assert 'later marker was not found' in result['error']
+
+
+def test_capture_propagates_unrelated_sweep_runtime_error(tmp_path, monkeypatch):
+    e = make_engine()
+    monkeypatch.setattr(e, '_run_sweep', Mock(side_effect=RuntimeError('audio device failure')))
+
+    with pytest.raises(RuntimeError, match='audio device failure'):
+        e.capture_ir(tmp_path / 'measurement_ir.wav', tmp_path / 'measurement_dist.wav', save=False)
+
+
+def _make_archivable_capture(engine, stream_status=None):
+    prepared = engine._prepare_sweep()
+    mic, loop = ideal_capture(prepared, acoustic_delay=31)
+    capture = engine._finish_sweep(prepared, mic, loop)
+    capture['capture_metadata'].update(
+        actual_sample_rate=FS,
+        stream_latency_s=0.012,
+        stream_status=stream_status or [],
+    )
+    return capture
+
+
+def test_stream_health_rejection_archive_preserves_raw_channels_and_reference(tmp_path, monkeypatch):
+    e = make_engine()
+    e.cap['max_capture_retries'] = 1
+    session_dir = tmp_path / 'session'
+    e.set_session_directory(session_dir)
+    status = [{'sample': 1234, 'status': 'InputUnderflow'}]
+    capture = _make_archivable_capture(e, status)
+    monkeypatch.setattr(e, '_run_sweep', lambda: capture)
+
+    result = e.capture_ir(
+        session_dir / 'measurement_ir.wav', session_dir / 'Distortion' / 'measurement_dist.wav',
+        save=True, include_debug_artifacts=False)
+
+    assert result['ir_linear'] is None
+    assert not (session_dir / 'measurement_ir.wav').exists()
+    archive_dirs = list((session_dir / 'failed').glob('measurement_*'))
+    assert len(archive_dirs) == 1
+    capture_path = archive_dirs[0] / 'attempt_01_capture.wav'
+    failure_path = archive_dirs[0] / 'attempt_01_failure.json'
+    document = json.loads(failure_path.read_text(encoding='utf-8'))
+    with sf.SoundFile(capture_path) as wav_info:
+        assert wav_info.subtype == 'FLOAT'
+    raw, sample_rate = sf.read(capture_path, dtype='float32', always_2d=True)
+    assert sample_rate == FS
+    assert raw.shape == (len(capture['raw_recordings'][0]), 2)
+    np.testing.assert_array_equal(raw[:, 0], capture['raw_recordings'][0])
+    np.testing.assert_array_equal(raw[:, 1], capture['raw_recordings'][1])
+
+    assert document['schema_version'] == 1
+    assert document['measurement_label'] == 'measurement'
+    assert document['attempt'] == document['attempt_limit'] == 1
+    assert document['sample_rate'] == FS
+    assert document['channel_mapping']['recording_order'] == ['electrical_loopback', 'microphone']
+    assert document['channel_mapping']['input_channels'] == {'electrical_loopback': 0, 'microphone': 1}
+    assert document['planned_playback_marker_positions_samples'] == capture['capture_metadata']['playback_marker_starts']
+    assert document['observed_stream']['actual_sample_rate'] == FS
+    assert document['observed_stream']['stream_latency_s'] == 0.012
+    assert document['observed_stream']['stream_status'] == status
+    assert document['detected_alignment_positions']
+
+    assert 'stream health rejection' in document['reason']
+    reference_link = document['artifacts']['shared_reference_path_relative_to_failure_json']
+    reference_path = (failure_path.parent / reference_link).resolve()
+    assert reference_path.is_relative_to((session_dir / 'debug').resolve())
+    with np.load(reference_path) as reference:
+        for key, values in capture['digital_reference'].items():
+            np.testing.assert_array_equal(reference[key], values)
+        np.testing.assert_array_equal(reference['marker'], capture['digital_reference']['marker'])
+
+
+@pytest.mark.parametrize(
+    'has_partial_alignment', [False, True],
+    ids=['first-marker-failure', 'later-marker-failure'],
+)
+def test_alignment_rejection_archives_raw_capture_and_partial_positions(
+        tmp_path, monkeypatch, has_partial_alignment):
+    e = make_engine()
+    e.cap['max_capture_retries'] = 1
+    session_dir = tmp_path / 'session'
+    e.set_session_directory(session_dir)
+    prepared = e._prepare_sweep()
+    mic, loop = ideal_capture(prepared, acoustic_delay=31)
+
+    def fail_alignment(*args, **kwargs):
+        e.alignment_engine.last_alignment = []
+        if has_partial_alignment:
+            marker_start = prepared['timing']['playback_marker_starts'][0] + 80
+            e.alignment_engine.last_alignment.append({
+                'repeat': 0,
+                'marker_start_sample': marker_start,
+                'sweep_start_sample': marker_start + prepared['timing']['sweep_offset_samples'],
+            })
+        raise audio.CaptureAlignmentError('later marker was not found')
+
+    monkeypatch.setattr(e.alignment_engine, 'sync_and_average', fail_alignment)
+    with pytest.raises(audio.CaptureAlignmentError) as failure:
+        e._finish_sweep(prepared, mic, loop)
+    monkeypatch.setattr(e, '_run_sweep', Mock(side_effect=failure.value))
+
+    result = e.capture_ir(
+        session_dir / 'measurement_ir.wav', session_dir / 'Distortion' / 'measurement_dist.wav', save=True)
+
+    assert result['ir_linear'] is None
+    archive_dir = next((session_dir / 'failed').glob('measurement_*'))
+    capture_path = archive_dir / 'attempt_01_capture.wav'
+    failure_path = archive_dir / 'attempt_01_failure.json'
+    document = json.loads(failure_path.read_text(encoding='utf-8'))
+    raw, _ = sf.read(capture_path, dtype='float32', always_2d=True)
+    expected_positions = []
+    if has_partial_alignment:
+        marker_start = prepared['timing']['playback_marker_starts'][0] + 80
+        expected_positions.append({
+            'repeat': 1,
+            'marker_start_sample': marker_start,
+            'sweep_start_sample': marker_start + prepared['timing']['sweep_offset_samples'],
+        })
+    np.testing.assert_array_equal(raw[:, 0], loop)
+    np.testing.assert_array_equal(raw[:, 1], mic)
+    assert document['exception'] == {
+        'type': 'CaptureAlignmentError', 'message': 'later marker was not found'}
+    assert document['planned_playback_marker_positions_samples'] == prepared['timing']['playback_marker_starts']
+    assert document['detected_alignment_positions'] == expected_positions
+    reference_path = (failure_path.parent /
+                      document['artifacts']['shared_reference_path_relative_to_failure_json']).resolve()
+    with np.load(reference_path) as reference:
+        for key, values in failure.value.capture_context['digital_reference'].items():
+            np.testing.assert_array_equal(reference[key], values)
+
+
+def test_mixed_rejections_archive_each_attempt_and_repeated_measurement_uniquely(
+        tmp_path, monkeypatch):
+    e = make_engine()
+    e.cap['max_capture_retries'] = 3
+    session_dir = tmp_path / 'session'
+    e.set_session_directory(session_dir)
+    underflow = _make_archivable_capture(e, [{'sample': 55, 'status': 'OutputOverflow'}])
+    clean_capture = _make_archivable_capture(e)
+    captures = iter([underflow, clean_capture, clean_capture, underflow])
+    monkeypatch.setattr(e, '_run_sweep', lambda: next(captures))
+    e.detectors = (*e.detectors, CaptureDetector(
+        'test_rejection', 'raw', lambda context: CaptureIssue('test_rejection', 'test rejection'),
+        'retry_check_test_rejection', 'Test rejection', 'Test-only rejection.'))
+    monkeypatch.setattr(e, '_process_capture', lambda result: (np.zeros(1), np.zeros(1)))
+    monkeypatch.setattr(e.verifier, 'calculate_metrics', lambda *args, **kwargs: {
+        'psr': 0.5,
+        'psr_reference': None,
+    })
+    ir_path = session_dir / 'measurement_ir.wav'
+    dist_path = session_dir / 'Distortion' / 'measurement_dist.wav'
+
+    first = e.capture_ir(ir_path, dist_path, save=True, include_debug_artifacts=False)
+    e.cap['max_capture_retries'] = 1
+    second = e.capture_ir(ir_path, dist_path, save=True, include_debug_artifacts=False)
+
+    assert first['ir_linear'] is None and second['ir_linear'] is None
+    archive_dirs = list((session_dir / 'failed').glob('measurement_*'))
+    assert len(archive_dirs) == 4
+    assert len({path.name for path in archive_dirs}) == 4
+    documents = [json.loads((path / next(path.glob('*_failure.json')).name).read_text(encoding='utf-8'))
+                 for path in archive_dirs]
+    reasons = [document['reason'] for document in documents]
+    assert any('stream health rejection' in reason for reason in reasons)
+    assert any('test rejection' in reason for reason in reasons)
+    assert sorted(document['attempt'] for document in documents) == [1, 1, 2, 3]
+    assert not ir_path.exists()
+    assert not dist_path.exists()
+
+
+@pytest.mark.parametrize(('save', 'debug_saves'), [(False, True), (True, False)])
+def test_failed_capture_flags_suppress_archives(tmp_path, monkeypatch, save, debug_saves):
+    e = make_engine()
+    e.cap.update(max_capture_retries=1, debug_saves=debug_saves)
+    session_dir = tmp_path / 'session'
+    e.set_session_directory(session_dir)
+    capture = _make_archivable_capture(e, [{'sample': 10, 'status': 'InputUnderflow'}])
+    monkeypatch.setattr(e, '_run_sweep', lambda: capture)
+
+    e.capture_ir(
+        session_dir / 'measurement_ir.wav', session_dir / 'Distortion' / 'measurement_dist.wav', save=save)
+
+    assert not (session_dir / 'failed').exists()
+
+
+def test_failed_archive_write_error_is_logged_and_retry_continues(tmp_path, monkeypatch):
+    e = make_engine()
+    e.cap['max_capture_retries'] = 2
+    session_dir = tmp_path / 'session'
+    e.set_session_directory(session_dir)
+    capture = _make_archivable_capture(e, [{'sample': 10, 'status': 'InputUnderflow'}])
+    calls = []
+
+    def run_sweep():
+        calls.append(True)
+        return capture
+
+    log = Mock()
+    monkeypatch.setattr(e, '_run_sweep', run_sweep)
+    monkeypatch.setattr(e, '_save_wav_with_metadata', Mock(side_effect=OSError('disk full')))
+    monkeypatch.setattr(audio, 'logger', log)
+
+    result = e.capture_ir(
+        session_dir / 'measurement_ir.wav', session_dir / 'Distortion' / 'measurement_dist.wav', save=True)
+
+    assert len(calls) == 2
+    assert result['ir_linear'] is None
+    assert log.exception.call_count == 2
+    assert all('continuing capture retries' in call.args[0] for call in log.exception.call_args_list)
+    assert not list((session_dir / 'failed').rglob('*_failure.json'))
+
+
+def test_preview_returns_original_raw_channels_without_saving(monkeypatch, tmp_path):
+    engine, capture = setup_capture(monkeypatch, tmp_path)
+    result = engine.preview_ir()
+    assert result['raw_recordings'] is capture['raw_recordings']
+    assert result['ir_linear'] is not None
+    assert not result['saved']
+    assert not list(tmp_path.rglob('*.wav'))
+
+
+@pytest.mark.parametrize('operation', ['capture', 'preview'])
+@pytest.mark.parametrize('stage', ['raw', 'metrics'])
+@pytest.mark.parametrize('persistent', [False, True])
+def test_swapped_detector_uses_existing_retry_flow(monkeypatch, tmp_path, operation, stage, persistent):
+    engine, capture = setup_capture(monkeypatch, tmp_path)
+    engine.cap['max_capture_retries'] = 3
+    contexts = []
+
+    def check(context):
+        contexts.append(context)
+        if stage == 'raw':
+            assert context.capture is capture
+        assert context.capture['raw_recordings'][0] is capture['raw_recordings'][0]
+        if stage == 'metrics':
+            assert context.metrics is not None
+            assert context.ir_full is not None and context.ir_linear is not None
+        else:
+            assert context.metrics is None and context.ir_linear is None
+        if persistent or len(contexts) == 1:
+            return CaptureIssue('replacement', 'replacement detector rejected capture')
+        return None
+
+    engine.detectors = (CaptureDetector(
+        'replacement', stage, check, 'retry_check_replacement', 'Replacement', 'Test detector'),)
+    if operation == 'capture':
+        result = engine.capture_ir(tmp_path / 'ir.wav', tmp_path / 'dist.wav', save=False)
+    else:
+        result = engine.preview_ir()
+    assert len(contexts) == (3 if persistent else 2)
+    assert (result['ir_linear'] is None) == persistent
+    assert bool(result.get('error')) == persistent
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_factory_loads_all_detector_switches(mock_config, enabled):
+    from nfs.capture_detection import DEFAULT_DETECTORS
+
+    config = configparser.ConfigParser()
+    config.read(mock_config)
+    for detector in DEFAULT_DETECTORS:
+        config['sweep'][detector.enabled_key] = str(enabled)
+    with mock_config.open('w') as handle:
+        config.write(handle)
+    engine = AudioFactory.create(str(mock_config))
+    assert all(engine.cap[d.enabled_key] is enabled for d in DEFAULT_DETECTORS)
+
+
+def test_legacy_debug_toggle_cannot_disable_measurement_retention(mock_config):
+    config = configparser.ConfigParser()
+    config.read(mock_config)
+    config['sweep']['debug_saves'] = 'False'
+    with mock_config.open('w') as handle:
+        config.write(handle)
+    engine = AudioFactory.create(str(mock_config))
+    assert engine.cap['debug_saves'] is True
+    from nfs.debug_artifacts import FileDebugArtifactHandler
+    assert isinstance(engine.debug_handler, FileDebugArtifactHandler)
+
+
+def _single_reference_capture(engine):
+    original = engine.cap
+    try:
+        engine.cap = dict(original, num_sweeps=1)
+        plan = engine._prepare_sweep()
+        mic, loop = ideal_capture(plan)
+        return engine._raw_capture(plan, mic, loop)
+    finally:
+        engine.cap = original
+        engine._capture_component()
+
+
+def _golden_engine(monkeypatch, tmp_path):
+    from nfs.capture_detection import DEFAULT_DETECTORS
+
+    engine, capture = setup_capture(monkeypatch, tmp_path)
+    engine.detectors = tuple(d for d in DEFAULT_DETECTORS if d.name == 'loopback_reference')
+    engine.cap['retry_check_loopback_reference'] = True
+    single = _single_reference_capture(engine)
+    monkeypatch.setattr(engine, '_run_sweep', lambda: single if engine.cap['num_sweeps'] == 1 else capture)
+    return engine, capture
+
+
+def test_golden_reference_bootstrap_retries_and_session_reset(monkeypatch, tmp_path):
+    engine, capture = _golden_engine(monkeypatch, tmp_path)
+    from copy import deepcopy
+    bad = deepcopy(capture)
+    timing = bad['capture_metadata']
+    # Damage repeat 3: averaging must not hide it from the detector.
+    start = timing['aligned_repeats'][2]['sweep_start_sample'] + timing['guard_samples'] + 20000
+    bad['raw_recordings'][0][start:start + 1000] = 0
+    single = _single_reference_capture(engine)
+    run = Mock(side_effect=[single, single, single, bad, capture])
+    monkeypatch.setattr(engine, '_run_sweep', run)
+    engine.begin_measurement_set()
+    assert run.call_count == 3
+    golden = engine._detector_state['loopback_reference']
+    assert golden.reference.waveform.shape[0] == 1
+    assert engine.cap['num_sweeps'] == 3
+    assert engine.capture_engine.cap is engine.cap
+    result = engine.capture_ir(tmp_path / 'ir.wav', tmp_path / 'dist.wav', save=False)
+    assert run.call_count == 5 and result['retries'] == 1
+    assert engine._detector_state['loopback_reference'] is golden  # Fixed across retries.
+    engine.end_measurement_set()
+    assert not engine._detector_state and not engine._measurement_set_active
+    run.side_effect = [single] * 3
+    engine.begin_measurement_set()
+    assert engine._detector_state['loopback_reference'] is not golden
+    engine.set_session_directory(tmp_path / 'another-session')
+    assert not engine._detector_state and not engine._measurement_set_active
+
+
+def test_golden_reference_failed_bootstrap_does_not_publish_state(monkeypatch, tmp_path):
+    from copy import deepcopy
+
+    engine, capture = _golden_engine(monkeypatch, tmp_path)
+    capture = _single_reference_capture(engine)
+    bad = deepcopy(capture)
+    bad['raw_recordings'][0][:] *= 1.1
+    run = Mock(side_effect=[capture, bad, capture])
+    monkeypatch.setattr(engine, '_run_sweep', run)
+    with pytest.raises(ValueError, match='Golden loopback reference failed'):
+        engine.begin_measurement_set()
+    assert run.call_count == 3
+    assert not engine._detector_state and not engine._measurement_set_active
+    assert engine.cap['num_sweeps'] == 3
+    assert engine.capture_engine.cap is engine.cap
+
+
+def test_golden_reference_disabled_and_standalone_do_not_bootstrap(monkeypatch, tmp_path):
+    engine, capture = _golden_engine(monkeypatch, tmp_path)
+    run = Mock(return_value=capture)
+    monkeypatch.setattr(engine, '_run_sweep', run)
+    # Enabled but outside a set: standalone preview remains a single capture.
+    assert engine.preview_ir()['ir_linear'] is not None
+    assert run.call_count == 1
+    engine.cap['retry_check_loopback_reference'] = False
+    engine.begin_measurement_set()
+    assert run.call_count == 1
+    assert not engine._detector_state
+
+
+def test_stop_during_reference_capture_discards_state(monkeypatch, tmp_path):
+    from nfs.capture_detection import DetectorPreparationCancelled
+
+    engine, capture = _golden_engine(monkeypatch, tmp_path)
+    run = Mock(return_value=capture)
+    monkeypatch.setattr(engine, '_run_sweep', run)
+    proceed = Mock(side_effect=[True, False])
+    with pytest.raises(DetectorPreparationCancelled):
+        engine.begin_measurement_set(proceed)
+    assert run.call_count == 1
+    assert not engine._detector_state and not engine._measurement_set_active
+
+
+def test_golden_reference_shared_npz_roundtrip_and_failed_capture_link(monkeypatch, tmp_path):
+    from copy import deepcopy
+    from nfs.capture_detection.loopback_reference import load_loopback_reference, loopback_reference
+
+    engine, capture = _golden_engine(monkeypatch, tmp_path)
+    prepared = engine._prepare_sweep()
+    mic, loop = ideal_capture(prepared)
+    capture = engine._raw_capture(prepared, mic, loop)
+    single = _single_reference_capture(engine)
+    monkeypatch.setattr(engine, '_run_sweep', lambda: single if engine.cap['num_sweeps'] == 1 else capture)
+    engine.begin_measurement_set()
+    golden = engine._detector_state['loopback_reference']
+    writer = Mock(wraps=audio.np.savez_compressed)
+    monkeypatch.setattr(audio.np, 'savez_compressed', writer)
+    first = engine.capture_ir(tmp_path / 'first_ir.wav', tmp_path / 'first_dist.wav',
+                              include_debug_artifacts=False)
+    second = engine.capture_ir(tmp_path / 'second_ir.wav', tmp_path / 'second_dist.wav',
+                               include_debug_artifacts=False)
+    assert first['capture_metadata']['reference_file'] == second['capture_metadata']['reference_file']
+    archive_path = engine.debug_dir / first['capture_metadata']['reference_file']
+    with np.load(archive_path, allow_pickle=False) as saved:
+        restored = load_loopback_reference(saved)
+        np.testing.assert_array_equal(saved['inverse'], capture['digital_reference']['inverse'])
+        np.testing.assert_array_equal(restored.reference.waveform, golden.reference.waveform)
+        np.testing.assert_array_equal(restored.reference.marker_anchor, golden.reference.marker_anchor)
+        np.testing.assert_array_equal(restored.marker, golden.marker)
+        assert restored.reference.layout == golden.reference.layout
+        assert restored.reference.limits == golden.reference.limits
+        assert restored.bootstrap_pairs == golden.bootstrap_pairs
+        assert json.loads(saved['metadata_json'].item())['schema'] == 'shared_reference_v2'
+    bad = deepcopy(capture)
+    bad['raw_recordings'][0][:] *= 1.1
+    engine.cap['max_capture_retries'] = 1
+    monkeypatch.setattr(engine, '_run_sweep', lambda: bad)
+    result = engine.capture_ir(tmp_path / 'bad_ir.wav', tmp_path / 'bad_dist.wav')
+    assert result['error']
+    failure = next((engine.rec_dir / 'failed').rglob('*_failure.json'))
+    document = json.loads(failure.read_text())
+    assert document['detected_alignment_positions'] == []  # Rejected before DSP alignment.
+    link = document['artifacts']['shared_reference_path_relative_to_failure_json']
+    assert (failure.parent / link).resolve() == archive_path.resolve()
+    assert writer.call_count == 1  # All points/attempts share the existing NPZ.
+    engine.end_measurement_set()
+    # Replay with only the restored reference after the live state and file are closed.
+    context = CaptureContext(capture, engine.hw['fs'], {},
+                             detector_state={'loopback_reference': restored}, measurement_set=True)
+    assert loopback_reference(context) is None
+    assert loopback_reference(replace(context, capture=bad)) is not None
+
+
+def test_golden_reference_settings_are_part_of_shared_archive_identity(monkeypatch, tmp_path):
+    engine, capture = _golden_engine(monkeypatch, tmp_path)
+    engine.begin_measurement_set()
+    first = engine._save_shared_reference(capture['digital_reference'], capture['acquisition_metadata'])
+    original = (engine.debug_dir / first['reference_file']).read_bytes()
+    golden = engine._detector_state['loopback_reference']
+    engine._detector_state['loopback_reference'] = replace(
+        golden, reference=replace(golden.reference, limits=replace(golden.reference.limits, frequency_margin_db=7.)))
+    second = engine._save_shared_reference(capture['digital_reference'], capture['acquisition_metadata'])
+    assert second['reference_id'] != first['reference_id']
+    assert (engine.debug_dir / first['reference_file']).read_bytes() == original
+
+
+@pytest.mark.parametrize(('save', 'debug'), [(False, True), (True, False)])
+def test_golden_reference_archiving_respects_capture_save_flags(monkeypatch, tmp_path, save, debug):
+    engine, capture = _golden_engine(monkeypatch, tmp_path)
+    engine.cap['debug_saves'] = debug
+    engine.begin_measurement_set()
+    engine.capture_ir(tmp_path / 'ir.wav', tmp_path / 'dist.wav', save=save, include_debug_artifacts=False)
+    assert not list(tmp_path.rglob('*.npz'))
+
+
+@pytest.mark.parametrize('operation', ['capture', 'preview'])
+def test_raw_rejection_precedes_alignment_averaging_and_deconvolution(monkeypatch, tmp_path, operation):
+    engine = make_engine()
+    prepared = engine._prepare_sweep()
+    mic, loop = ideal_capture(prepared)
+    raw = engine._raw_capture(prepared, mic, loop)
+    monkeypatch.setattr(engine, '_run_sweep', lambda: raw)
+    order = []
+
+    def check_raw(context):
+        order.append('raw')
+        assert context.capture is raw
+        assert 'aligned_repeats' not in context.capture['capture_metadata']
+        assert 'rx_mic_conditioned' not in context.capture
+        assert context.capture['raw_recordings'][0] is loop
+        if len(order) == 1:
+            return CaptureIssue('test_raw', 'reject before DSP')
+
+    align = engine._align_capture
+    process = engine._process_capture
+
+    def align_accepted(capture):
+        order.append('align/average')
+        return align(capture)
+
+    def deconvolve(capture):
+        order.append('deconvolve')
+        return process(capture)
+
+    def check_metrics(context):
+        order.append('metrics')
+        assert context.ir_linear is not None
+
+    engine.detectors = (
+        CaptureDetector('test_raw', 'raw', check_raw, 'test_raw', 'Raw', ''),
+        CaptureDetector('test_metrics', 'metrics', check_metrics, 'test_metrics', 'Metrics', ''),
+    )
+    monkeypatch.setattr(engine, '_align_capture', align_accepted)
+    monkeypatch.setattr(engine, '_process_capture', deconvolve)
+    if operation == 'capture':
+        result = engine.capture_ir(tmp_path / 'ir.wav', tmp_path / 'dist.wav', save=False)
+    else:
+        result = engine.preview_ir()
+    assert result['ir_linear'] is not None
+    assert order == ['raw', 'raw', 'align/average', 'deconvolve', 'metrics']
+
+
+def test_golden_bootstrap_does_not_call_dsp_alignment(monkeypatch):
+    engine = make_engine()
+    prepared = engine._prepare_sweep()
+    mic, loop = ideal_capture(prepared)
+    raw = _single_reference_capture(engine)
+    monkeypatch.setattr(engine, '_run_sweep', Mock(return_value=raw))
+    align = Mock(side_effect=AssertionError('DSP must not run during bootstrap'))
+    monkeypatch.setattr(engine.alignment_engine, 'sync_and_average', align)
+    engine.cap['retry_check_loopback_reference'] = True
+    engine.begin_measurement_set()
+    assert engine._run_sweep.call_count == 3
+    align.assert_not_called()
+    assert 'loopback_reference' in engine._detector_state
+
+
+def test_mock_interface_can_prepare_golden_reference_from_raw_captures(mock_config):
+    engine = AudioFactory.create(str(mock_config))
+    engine.cap['retry_check_loopback_reference'] = True
+    engine.begin_measurement_set()
+    assert engine._detector_state['loopback_reference'].reference.layout.fs == engine.hw['fs']
+    engine.end_measurement_set()
+
+
+def _acknowledge_events(events):
+    def observe(event):
+        events.append(event)
+        if event.decision is not None:
+            event.decision.choose('continue')
+    return observe
+
+
+def test_reference_progress_events_and_duration(monkeypatch, tmp_path):
+    engine, _ = _golden_engine(monkeypatch, tmp_path)
+    events = []
+    engine.set_detector_observer(_acknowledge_events(events))
+    engine.begin_measurement_set()
+    assert [event.kind for event in events] == [
+        'preparing', 'preparation_progress', 'preparation_progress', 'preparation_progress',
+        'checking', 'preparation_ready']
+    assert [event.completed for event in events[1:4]] == [1, 2, 3]
+    plan = engine._prepare_sweep()
+    assert events[0].duration_s == pytest.approx(engine._capture_duration_s(num_sweeps=1))
+    assert events[-1].hold_seconds == 1
+    assert events[-1].decision.choice == 'continue'
+
+
+@pytest.mark.parametrize('choice', ['disable_for_scan', 'cancel'])
+def test_reference_failure_decision_is_scoped_to_scan(monkeypatch, tmp_path, choice):
+    from nfs.capture_detection import DetectorPreparationCancelled
+
+    engine, capture = _golden_engine(monkeypatch, tmp_path)
+    capture = _single_reference_capture(engine)
+    bad = dict(capture, raw_recordings=(capture['raw_recordings'][0] * 1.1, capture['raw_recordings'][1]))
+    run = Mock(side_effect=[capture, bad, capture])
+    monkeypatch.setattr(engine, '_run_sweep', run)
+    events = []
+
+    def observe(event):
+        events.append(event)
+        if event.decision:
+            event.decision.choose(choice)
+
+    engine.set_detector_observer(observe)
+    if choice == 'cancel':
+        with pytest.raises(DetectorPreparationCancelled):
+            engine.begin_measurement_set()
+        assert not engine._measurement_set_active
+    else:
+        engine.begin_measurement_set()
+        assert engine._measurement_set_active
+        assert 'loopback_reference' in engine._detector_context(capture).disabled_detectors
+        from nfs.capture_detection import find_issue
+        assert find_issue(engine.detectors, 'raw', engine._detector_context(capture)) is None
+    assert events[-1].kind == 'preparation_failed'
+    assert run.call_count == 3
+    assert engine.cap['retry_check_loopback_reference'] is True  # Saved selection stays intact.
+    engine.end_measurement_set()
+    assert not engine._disabled_detectors
+
+
+@pytest.mark.parametrize('stop', [False, True])
+def test_live_rejection_events_obey_attempt_limit(monkeypatch, tmp_path, stop):
+    engine, capture = setup_capture(monkeypatch, tmp_path)
+    run = Mock(return_value=capture)
+    monkeypatch.setattr(engine, '_run_sweep', run)
+    engine.detectors = (CaptureDetector('custom', 'raw', lambda context: CaptureIssue('custom', 'test fault'),
+                                       'custom', 'Custom check', ''),)
+    engine.cap.update(max_capture_retries=3, stop_on_capture_failure=stop)
+    events = []
+    engine.set_detector_observer(_acknowledge_events(events))
+    result = engine.capture_ir(tmp_path / 'ir.wav', tmp_path / 'dist.wav', save=False)
+    assert run.call_count == 3
+    assert result['stop_scan'] is stop
+    assert [(event.kind, event.attempt) for event in events] == [
+        ('attempt_rejected', 1), ('retry_started', 2), ('attempt_rejected', 2),
+        ('retry_started', 3), ('attempt_rejected', 3), ('point_failed', 3)]
+
+
+def test_live_retry_reports_acceptance(monkeypatch, tmp_path):
+    engine, capture = setup_capture(monkeypatch, tmp_path)
+    checks = iter([CaptureIssue('custom', 'test fault'), None])
+    engine.detectors = (CaptureDetector('custom', 'raw', lambda context: next(checks),
+                                       'custom', 'Custom check', ''),)
+    events = []
+    engine.set_detector_observer(_acknowledge_events(events))
+    result = engine.capture_ir(tmp_path / 'ir.wav', tmp_path / 'dist.wav', save=False)
+    assert result['retries'] == 1
+    assert [event.kind for event in events] == ['attempt_rejected', 'retry_started', 'checking', 'point_accepted']
+    assert events[-1].decision.choice == 'continue'

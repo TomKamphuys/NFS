@@ -51,6 +51,7 @@ PANEL_LABELS = [
     "Frequency Response",
     "3D Progress",
     "Impulse Response",
+    "Raw Signals",
 ]
 DEFAULT_VISIBLE_PANELS = list(PANEL_LABELS)
 DEFAULT_PANEL_ORDER = list(PANEL_LABELS)
@@ -162,6 +163,20 @@ def _grid_z_center() -> float:
 
 def _find_grid_file() -> Path | None:
     root = _project_dir()
+
+    # Check for a user-supplied CSV filename in config (FileMeasurementPoints)
+    try:
+        parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
+        parser.read("config.ini")
+        if parser.has_section("motion_manager") and parser.has_option("motion_manager", "filename"):
+            filename = parser.get("motion_manager", "filename").strip()
+            if filename:
+                user_path = Path(filename)
+                if user_path.exists():
+                    return user_path
+    except Exception:
+        pass
+
     try:
         from . import project
 
@@ -269,7 +284,47 @@ def _find_latest_ir_file() -> Path | None:
                 path for path in directory.glob("*_ir.wav")
                 if "dist" not in path.name.lower()
             )
+    attempts = root/'measurement_set'/'review_attempts'
+    files.extend(attempts.glob('*/*/*_ir.wav'))
     return max(files, key=lambda path: path.stat().st_mtime) if files else None
+
+
+def _find_latest_capture_file() -> Path | None:
+    """Return the most recently modified raw capture wav file from debug directories."""
+    root = _project_dir()
+    dirs = [
+        root / "measurement_set" / "debug",
+        root / "single_measurements" / "debug",
+        root / "Recordings" / "debug",
+    ]
+    files: list[Path] = []
+    for directory in dirs:
+        if directory.exists():
+            files.extend(
+                path for path in directory.glob("*_capture.wav")
+            )
+    attempts = root/'measurement_set'/'review_attempts'
+    files.extend(attempts.glob('*/*/debug/*_capture.wav'))
+    return max(files, key=lambda path: path.stat().st_mtime) if files else None
+
+
+def _load_latest_capture() -> tuple[Path | None, np.ndarray | None, np.ndarray | None, int | None]:
+    """Load the latest raw capture WAV, returning (path, loopback, mic, sample_rate)."""
+    path = _find_latest_capture_file()
+    if path is None:
+        return None, None, None, None
+    try:
+        data, fs = sf.read(path)
+        if data.ndim > 1:
+            loopback = np.asarray(data[:, 0], dtype=float)
+            mic = np.asarray(data[:, 1], dtype=float)
+        else:
+            loopback = np.asarray(data, dtype=float)
+            mic = loopback
+        return path, loopback, mic, int(fs)
+    except Exception as exc:
+        logger.error(f"Error loading capture file {path}: {exc}")
+        return path, None, None, None
 
 
 def _load_latest_ir() -> tuple[Path | None, np.ndarray | None, int | None]:
@@ -550,9 +605,13 @@ class LiveCapturePane(QWidget):
         self.config_file = config_file
         self.visible_active = True
         self.last_ir_mtime = 0.0
+        self.last_capture_mtime = 0.0
+        self.last_preview_token = None
         self.grid_points: list[tuple[float, float, float]] = []
         self.grid_df: pd.DataFrame | None = None
-        self._completed_positions: list[dict[str, float]] = []
+        # Each entry: {"r": ..., "phi": ..., "z": ..., "status": "ok" | "retried" | "failed"}
+        self._completed_positions: list[dict[str, Any]] = []
+        self._active_recapture_position = None
         self.fr_smoothing_fraction = 24
         self.viewer_backend = self._read_viewer_backend()
         self._pyvista_error: str | None = None
@@ -684,6 +743,15 @@ class LiveCapturePane(QWidget):
         self.impulse = MatplotlibPlot("Impulse Response", "Time (ms)", "Amplitude")
         self.impulse.setMinimumHeight(286)
         i_layout.addWidget(self.impulse)
+
+        self.raw_section, raw_content = self._add_section("Raw Signals")
+        raw_layout = QVBoxLayout(raw_content)
+        self.raw_loopback = MatplotlibPlot("Raw Loopback Signal", "Time (ms)", "Amplitude")
+        self.raw_loopback.setMinimumHeight(200)
+        self.raw_mic = MatplotlibPlot("Raw Microphone Signal", "Time (ms)", "Amplitude")
+        self.raw_mic.setMinimumHeight(200)
+        raw_layout.addWidget(self.raw_loopback)
+        raw_layout.addWidget(self.raw_mic)
 
         prog_section, pr_content = self._add_section("Measurement Progress", self._reset_progress_view, config_label="3D Progress")
         pr_layout = QVBoxLayout(pr_content)
@@ -990,23 +1058,53 @@ class LiveCapturePane(QWidget):
     def refresh_if_changed(self) -> None:
         if not self.visible_active:
             return
+        preview = self.backend.get_preview_ir()
+        preview_token = (id(preview), preview.get('preview_created_at')) if isinstance(preview, dict) else None
+        preview_changed = preview_token != self.last_preview_token
+        self.last_preview_token = preview_token
         ir_file = _find_latest_ir_file()
         ir_mtime = ir_file.stat().st_mtime if ir_file else 0.0
-        if ir_mtime != self.last_ir_mtime:
+        if preview_changed or ir_mtime != self.last_ir_mtime:
             self.last_ir_mtime = ir_mtime
             self.refresh_ir_plots()
+        capture_file = _find_latest_capture_file()
+        capture_mtime = capture_file.stat().st_mtime if capture_file else 0.0
+        if preview_changed or capture_mtime != self.last_capture_mtime:
+            self.last_capture_mtime = capture_mtime
+            self.refresh_raw_signals()
 
     def on_progress_event(self, event: dict) -> None:
         """Handle real-time measurement progress events from ControlPane."""
         status = event.get("status", "")
         if status == "started":
-            self._completed_positions.clear()
+            self._active_recapture_position = (event['points'][0] if event.get('recapture') and event.get('points') else None)
+            if not event.get('recapture'):
+                self._completed_positions.clear()
             self.refresh_progress_viewer(0)
+            self.refresh_positions()
+        elif status == 'point_started' and event.get('recapture'):
+            self._active_recapture_position = event.get('position')
             self.refresh_positions()
         elif status == "point_complete":
             pos = event.get("position")
             if pos is not None:
-                self._completed_positions.append(pos)
+                retries = event.get("retries", 0)
+                pos_entry = dict(pos)
+                pos_entry["status"] = "retried" if int(retries) > 0 else "ok"
+                if event.get('recapture'):
+                    self._completed_positions[:] = [p for p in self._completed_positions
+                        if any(abs(p.get(k, 0)-pos.get(k, 0)) > .01 for k in ('r', 'phi', 'z'))]
+                self._completed_positions.append(pos_entry)
+            self.refresh_positions()
+        elif status == "point_failed":
+            pos = event.get("position")
+            if pos is not None:
+                pos_entry = dict(pos)
+                pos_entry["status"] = "failed"
+                if event.get('recapture'):
+                    self._completed_positions[:] = [p for p in self._completed_positions
+                        if any(abs(p.get(k, 0)-pos.get(k, 0)) > .01 for k in ('r', 'phi', 'z'))]
+                self._completed_positions.append(pos_entry)
             self.refresh_positions()
         elif status in ("finished", "failed"):
             self.refresh_positions()
@@ -1016,9 +1114,11 @@ class LiveCapturePane(QWidget):
         self.grid_points = _load_grid_points()
         self.grid_df = _load_grid_dataframe()
         self._completed_positions.clear()
+        self._active_recapture_position = None
         self.refresh_progress_viewer(0)
         self.refresh_positions()
         self.refresh_ir_plots()
+        self.refresh_raw_signals()
         self.refresh_meters()
 
     def refresh_on_tab_switch(self) -> None:
@@ -1029,6 +1129,7 @@ class LiveCapturePane(QWidget):
         self.refresh_progress_viewer(measured_count)
         self.refresh_positions()
         self.refresh_ir_plots()
+        self.refresh_raw_signals()
         self.refresh_meters()
 
     def refresh_positions(self) -> None:
@@ -1053,19 +1154,22 @@ class LiveCapturePane(QWidget):
                 grid_azimuth.append(phi)
                 grid_elevation.append(math.degrees(math.atan2(z - z_center, r)) if r > 0 else 0.0)
 
-        # Build completed point azimuth/elevation arrays (colored by elevation)
+        # Build completed point azimuth/elevation arrays with status
         comp_azimuth = []
         comp_elevation = []
+        comp_status = []
         for pos in self._completed_positions:
             r = pos["r"]
             phi = pos["phi"]
             z = pos["z"]
             comp_azimuth.append(phi)
             comp_elevation.append(math.degrees(math.atan2(z - z_center, r)) if r > 0 else 0.0)
+            comp_status.append(pos.get("status", "ok"))
 
         self.positions.set_data_with_progress(
             grid_azimuth, grid_elevation,
             comp_azimuth, comp_elevation,
+            completed_status=comp_status if comp_status else None,
             title="Measurement Positions (Azimuth vs Elevation)",
             x_range=(-180, 180),
             y_range=(-90, 90),
@@ -1087,6 +1191,15 @@ class LiveCapturePane(QWidget):
                     self.progress_engine.load_data(pd.DataFrame(rows), settings)
             if self.progress_engine.N > 0:
                 index = max(0, min(int(self.progress_engine.N) - 1, measured_count - 1))
+                target = getattr(self, '_active_recapture_position', None)
+                if target is not None and self.grid_df is not None and len(self.grid_df):
+                    # A re-capture queue's index is unrelated to the full grid's
+                    # index. Highlight the coordinate actually being measured.
+                    radius = self.grid_df['r_xy_mm'].to_numpy(dtype=float)
+                    phi = np.radians(self.grid_df['phi_deg'].to_numpy(dtype=float)-target['phi'])
+                    distance2 = (radius*np.cos(phi)-target['r'])**2 + (radius*np.sin(phi))**2
+                    distance2 += (self.grid_df['z_mm'].to_numpy(dtype=float)-target['z'])**2
+                    index = int(np.argmin(distance2))
                 self.progress_engine.curr_idx = index
                 self.progress_engine.exact_idx = float(index)
                 self.progress_engine.update_plot()
@@ -1143,22 +1256,22 @@ class LiveCapturePane(QWidget):
         )
 
     def refresh_ir_plots(self) -> None:
-        latest_file, ir, fs = _load_latest_ir()
-        title_name = latest_file.name if latest_file is not None else None
-        # Fall back to the test-sweep preview only when no IR files exist on disk.
-        # Do not use the preview merely because it is newer; a preview run before
-        # measurements would otherwise always replace the actual captured IR.
+        ir = fs = title_name = None
+        # A completed test sweep is the current live result even when this
+        # project has saved measurements. The backend clears the preview when
+        # changing project context or starting a saved measurement/scan.
+        preview = self.backend.get_preview_ir()
+        if isinstance(preview, dict):
+            preview_ir = preview.get("ir_linear")
+            if preview_ir is None:
+                preview_ir = preview.get("ir_full")
+            if preview_ir is not None and preview.get("fs") is not None:
+                candidate = np.asarray(preview_ir, dtype=float)
+                if candidate.ndim == 1 and candidate.size:
+                    ir, fs, title_name = candidate, int(preview['fs']), 'Test Sweep Preview'
         if ir is None:
-            preview = self.backend.get_preview_ir()
-            if isinstance(preview, dict):
-                preview_ir = preview.get("ir_linear")
-                if preview_ir is None:
-                    preview_ir = preview.get("ir_full")
-                preview_fs = preview.get("fs")
-                if preview_ir is not None and preview_fs is not None:
-                    ir = np.asarray(preview_ir, dtype=float)
-                    fs = int(preview_fs)
-                    title_name = "Test Sweep Preview"
+            latest_file, ir, fs = _load_latest_ir()
+            title_name = latest_file.name if latest_file is not None else None
         if ir is None or fs is None:
             self.imp_section.set_detail("Waiting for impulse response...")
             self.freq_section.set_detail("Waiting for frequency response...")
@@ -1211,4 +1324,41 @@ class LiveCapturePane(QWidget):
             log_x=True,
             x_range=(lower_frequency, nyquist),
             y_range=_auto_db_range(smoothed[audible]),
+        )
+
+    def refresh_raw_signals(self) -> None:
+        preview = self.backend.get_preview_ir()
+        title_name = 'Test Sweep Preview'
+        loopback = mic = fs = None
+        if isinstance(preview, dict):
+            recordings = preview.get('raw_recordings')
+            if recordings is not None and len(recordings) == 2 and preview.get('fs') is not None:
+                loopback, mic = (np.asarray(channel, dtype=float) for channel in recordings)
+                fs = int(preview['fs'])
+        else:
+            latest_file, loopback, mic, fs = _load_latest_capture()
+            title_name = latest_file.name if latest_file is not None else 'current capture'
+        if loopback is None or mic is None or fs is None:
+            self.raw_section.set_detail("Waiting for raw capture...")
+            self.raw_loopback.clear_data("No raw capture available", "Raw Loopback Signal")
+            self.raw_mic.clear_data("No raw capture available", "Raw Microphone Signal")
+            return
+        self.raw_section.set_detail(title_name)
+
+        # Show the full signal (no zoom)
+        time_axis = np.arange(len(loopback)) / fs * 1000.0
+
+        self.raw_loopback.set_data(
+            time_axis,
+            loopback,
+            title="Raw Loopback Signal",
+            y_range=_auto_waveform_range(loopback),
+            y_axis_mode="linear",
+        )
+        self.raw_mic.set_data(
+            time_axis,
+            mic,
+            title="Raw Microphone Signal",
+            y_range=_auto_waveform_range(mic),
+            y_axis_mode="linear",
         )

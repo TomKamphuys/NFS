@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from loguru import logger
+from nfs.capture_detection import DEFAULT_DETECTORS
 
 # ---------------------------------------------------------------------------
 # Schema
@@ -147,12 +148,14 @@ EDITABLE_SCHEMA: Dict[str, List[SchemaEntry]] = {
         ("out_dev_name", "str", "Saved output device name used to recover from device ID changes.", None),
         ("out_dev_hostapi", "str", "Saved output host API used to disambiguate audio devices.", None),
         ("fs", "int", "Sample rate in Hz. Must match the device's configured rate.", None),
-        ("blocksize", "int",
-         "Audio buffer size in samples. Must match the ASIO panel if applicable.", None),
         ("wasapi_exclusive", "bool",
          "Request exclusive WASAPI mode. Only relevant on Windows when not using ASIO.", None),
     ],
     "sweep": [
+        ("max_capture_retries", "int", "Maximum capture attempts per measurement point.", None),
+        ('stop_on_capture_failure', 'bool', 'Stop the scan when a point exhausts all capture attempts.', None),
+        *[(detector.enabled_key, "bool", detector.description, None)
+          for detector in DEFAULT_DETECTORS],
         ("naming_convention", "choice",
          "'tom' uses (r,phi,z).wav; 'dimitri' uses <orderID>_r..ph..z.._ir.wav.",
          ["tom", "dimitri"]),
@@ -172,11 +175,9 @@ EDITABLE_SCHEMA: Dict[str, List[SchemaEntry]] = {
         ("align_to_first_marker", "bool",
          "If True, fixed timing relative to the first marker; if False, resync each sweep.", None),
         ("pre_sil_ms", "float", "Silence before the sweep, in ms (lets the driver settle).", None),
-        ("post_sil_ms", "float", "Room decay and repeat spacing, in ms; also added once at the end for interface latency.", None),
+        ("post_sil_ms", "float", "Room decay and repeat spacing, in ms. Includes interface latency; increase it if the sweep or decay tail is truncated.", None),
         ("mic_tail_taper_ms", "float",
          "Legacy setting; new captures use post_sil_ms for room decay and a fixed 10 ms end fade.", None),
-        ("debug_saves", "bool",
-         "Save raw stereo capture and a capture log per position, with digital references shared per session.", None),
         ("h2_test_db", "opt_float",
          "Inject 2nd harmonic at this dB level for distortion tests. 'None' to disable.", None),
         ("h3_test_db", "opt_float",
@@ -392,6 +393,17 @@ def validate_dut_volume(config_file: str) -> list[str]:
     return missing
 
 
+_OBSOLETE_SWEEP_KEYS = (
+    "retry_check_loopback_silence",
+    "retry_check_mic_silence",
+    "retry_check_psr",
+    "retry_check_thd",
+    "retry_check_stream_health",
+    "retry_psr_threshold",
+    "retry_thd_threshold",
+)
+
+
 def save_config_values(
     config_file: str,
     values: Dict[Tuple[str, str], object],
@@ -422,6 +434,10 @@ def save_config_values(
             parser.add_section(section)
         parser.set(section, key, _format_for_ini(kind, typed))
 
+    if parser.has_section("sweep"):
+        for key in _OBSOLETE_SWEEP_KEYS:
+            parser.remove_option("sweep", key)
+
     backup_path = path.with_suffix(".old")
     try:
         import shutil
@@ -435,5 +451,3 @@ def save_config_values(
     logger.info(f"Configuration values saved to {path}; rebuilding dependent objects.")
     if on_apply is not None:
         on_apply()
-
-

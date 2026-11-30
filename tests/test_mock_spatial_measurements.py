@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from nfs.audio import AudioFactory, MockInterfaceAudio
+from nfs.audio_factory import AudioFactory
+from nfs.audio_mock import MockInterfaceAudio
 from nfs.datatypes import CylindricalPosition
 from nfs.nfs import NearFieldScanner
 from nfs.utils.spatial import DiscretePistonSpeakerModel, SphericalHarmonicSpeakerModel
@@ -27,7 +28,6 @@ in_ch_mic = 0
 in_ch_loop = 1
 out_ch_spkr = 0
 out_ch_ref = 1
-blocksize = 256
 wasapi_exclusive = False
 
 [sweep]

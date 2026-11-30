@@ -297,7 +297,8 @@ class TestMockInterfaceAudioIntegration:
 
     def test_mock_audio_without_position_callback(self):
         """Mock audio without position callback should produce flat response."""
-        from nfs.audio import MockInterfaceAudio, AudioFactory
+        from nfs.audio_factory import AudioFactory
+        from nfs.audio_mock import MockInterfaceAudio
         from nfs.utils.spatial import SphericalHarmonicSpeakerModel
 
         # Create a minimal config for mock_interface mode
@@ -312,7 +313,6 @@ class TestMockInterfaceAudioIntegration:
             "in_ch_loop": "1",
             "out_ch_spkr": "0",
             "out_ch_ref": "1",
-            "blocksize": "1024",
             "wasapi_exclusive": "false",
         }
         config["sweep"] = {
@@ -349,7 +349,7 @@ class TestMockInterfaceAudioIntegration:
 
     def test_mock_audio_with_spatial_model(self):
         """Mock audio with spatial model should produce different IRs for different positions."""
-        from nfs.audio import MockInterfaceAudio
+        from nfs.audio_mock import MockInterfaceAudio
         from nfs.utils.spatial import SphericalHarmonicSpeakerModel
         from nfs.audio import (
             SweepGenerator,
@@ -370,7 +370,6 @@ class TestMockInterfaceAudioIntegration:
             "ch_out_spkr": 0,
             "ch_out_ref": 1,
             "fs": fs,
-            "blocksize": 1024,
             "wasapi_exclusive": False,
         }
         cap_config = {
@@ -423,7 +422,7 @@ class TestMockInterfaceAudioIntegration:
 
     def test_set_position_callback(self):
         """set_position_callback should update the callback."""
-        from nfs.audio import MockInterfaceAudio
+        from nfs.audio_mock import MockInterfaceAudio
         from nfs.audio import (
             SweepGenerator,
             MarkerGenerator,
@@ -437,7 +436,7 @@ class TestMockInterfaceAudioIntegration:
         hw_config = {
             "dev_in": 0, "dev_out": 0, "ch_in_mic": 0, "ch_in_loop": 1,
             "ch_out_spkr": 0, "ch_out_ref": 1, "fs": fs,
-            "blocksize": 1024, "wasapi_exclusive": False,
+            "wasapi_exclusive": False,
         }
         cap_config = {
             "debug_saves": False, "sweep_dur_s": 0.5, "sweep_level_dbfs": -12.0,
@@ -474,7 +473,7 @@ class TestMockInterfaceAudioIntegration:
 
     def test_backward_compatibility_no_speaker_model(self):
         """Mock audio without speaker_model should behave as before."""
-        from nfs.audio import MockInterfaceAudio
+        from nfs.audio_mock import MockInterfaceAudio
         from nfs.audio import (
             SweepGenerator,
             MarkerGenerator,
@@ -488,7 +487,7 @@ class TestMockInterfaceAudioIntegration:
         hw_config = {
             "dev_in": 0, "dev_out": 0, "ch_in_mic": 0, "ch_in_loop": 1,
             "ch_out_spkr": 0, "ch_out_ref": 1, "fs": fs,
-            "blocksize": 1024, "wasapi_exclusive": False,
+            "wasapi_exclusive": False,
         }
         cap_config = {
             "debug_saves": False, "sweep_dur_s": 0.5, "sweep_level_dbfs": -12.0,

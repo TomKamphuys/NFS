@@ -1,3 +1,4 @@
+import nfs.audio_capture as capture_io
 import pytest
 import numpy as np
 import scipy.signal
@@ -13,11 +14,12 @@ import nfs.audio as audio_module
 from nfs.audio import (
     MarkerGenerator, SweepGenerator, HarmonicInjector,
     ProtectionFilter, DeconvolutionEngine, AlignmentEngine,
-    DSPVerificationTool, AudioFactory, find_device_id_by_name, get_devices_and_channels,
+    DSPVerificationTool, find_device_id_by_name, get_devices_and_channels,
     get_supported_sample_rates, resolve_device_id_by_saved_identity,
     SINE_RMS_FROM_PEAK,
     _AudioMeterWorker,
 )
+from nfs.audio_factory import AudioFactory
 from nfs.utils.dsp import DSPUtils
 from nfs.datatypes import CylindricalPosition
 
@@ -35,7 +37,7 @@ def test_audio_meter_worker_routes_channels_and_publishes_weighted_levels(monkey
         published.append((outputs.copy(), inputs.copy(), kwargs))
         updated.set()
 
-    monkeypatch.setattr(audio_module, "update_audio_meter_state", capture_update)
+    monkeypatch.setattr(capture_io, "update_audio_meter_state", capture_update)
     worker = _AudioMeterWorker(fs)
     worker.start()
     outputs = np.zeros((512, 4), dtype=np.float32)
@@ -87,7 +89,7 @@ def test_audio_meter_worker_defers_callback_status_logging(monkeypatch, fs):
 def test_audio_meter_worker_skips_backlog_and_processes_latest_100ms(monkeypatch, fs):
     published = []
     monkeypatch.setattr(
-        audio_module,
+        capture_io,
         "update_audio_meter_state",
         lambda outputs, inputs, **kwargs: published.append((outputs.copy(), inputs.copy())),
     )
@@ -499,7 +501,7 @@ def test_integration_with_mock_audio(tmp_path):
     config['audio'] = {
         'mode': 'mock_interface', 'fs': '48000', 'in_dev': '0', 'out_dev': '0',
         'in_ch_mic': '1', 'in_ch_loop': '0', 'out_ch_spkr': '0', 'out_ch_ref': '1',
-        'blocksize': '1024', 'wasapi_exclusive': 'False'
+        'wasapi_exclusive': 'False'
     }
     config['sweep'] = {
         'sweep_dur_s': '0.5', 'sweep_level_dbfs': '-10', 'num_sweeps': '1',
@@ -540,7 +542,6 @@ def test_audio_factory_accepts_comma_decimal_config_values(tmp_path):
         "in_ch_loop": "0",
         "out_ch_spkr": "0",
         "out_ch_ref": "1",
-        "blocksize": "1024",
         "wasapi_exclusive": "False",
     }
     config["sweep"] = {
@@ -566,7 +567,8 @@ def test_audio_factory_accepts_comma_decimal_config_values(tmp_path):
     audio = AudioFactory.create(str(config_path))
 
     assert audio.hw["wasapi_exclusive"] is False
-    assert audio.cap["debug_saves"] is False
+    # Retention is mandatory for Measurement Review, including legacy configs.
+    assert audio.cap["debug_saves"] is True
     assert audio.alignment_engine.align_to_first_marker is True
     assert audio.cap["sweep_dur_s"] == 0.5
     assert audio.cap["sweep_level_dbfs"] == -10.5
@@ -588,7 +590,7 @@ def test_audio_factory_accepts_comma_decimal_config_values(tmp_path):
     assert audio.protection_filter.hpf_corr_db_cap == 12.0
 
 
-@patch("nfs.audio.get_devices_and_channels")
+@patch("nfs.audio_capture.get_devices_and_channels")
 def test_find_device_id_by_name_handles_changed_id(mock_catalog):
     mock_catalog.return_value = {
         11: {
@@ -610,7 +612,7 @@ def test_find_device_id_by_name_handles_changed_id(mock_catalog):
     assert find_device_id_by_name("Missing", "ASIO") is None
 
 
-@patch("nfs.audio.get_devices_and_channels")
+@patch("nfs.audio_capture.get_devices_and_channels")
 def test_find_device_id_by_name_does_not_fall_back_to_wrong_hostapi(mock_catalog):
     mock_catalog.return_value = {
         4: {
@@ -656,7 +658,6 @@ def test_audio_factory_rejects_saved_pair_when_only_wrong_hostapi_exists(mock_pr
         "in_ch_loop": "1",
         "out_ch_spkr": "0",
         "out_ch_ref": "1",
-        "blocksize": "1024",
         "wasapi_exclusive": "False",
     }
     config["sweep"] = {
@@ -713,7 +714,6 @@ def test_audio_factory_resolves_saved_identity_without_configured_ids(mock_proce
         "in_ch_loop": "1",
         "out_ch_spkr": "0",
         "out_ch_ref": "1",
-        "blocksize": "1024",
         "wasapi_exclusive": "False",
     }
     config["sweep"] = {

@@ -19,6 +19,7 @@ from .config_support import (
     save_config_values,
 )
 from nfs.audio_process import get_audio_meter_state
+from nfs.capture_detection import DEFAULT_DETECTORS
 
 from .backend import BackendManager, Worker
 from .styles import primary_button, toggle_style
@@ -323,25 +324,20 @@ class AudioSetupPane(QWidget):
         advanced_audio.setCheckable(True)
         advanced_audio.setChecked(False)
         adv_grid = QGridLayout(advanced_audio)
-        self.blocksize = self._spin(_int_value(parser, "audio", "blocksize", 2048), 0, 65536, "", 0)
-        self.blocksize.setSpecialValueText("Automatic")
         self.wasapi = QCheckBox("WASAPI exclusive")
         self.wasapi.setChecked(_parse_bool(_value(parser, "audio", "wasapi_exclusive", "False")))
         self.wasapi.setStyleSheet(toggle_style())
-        blocksize_label = QLabel("Blocksize")
-        adv_grid.addWidget(blocksize_label, 0, 0)
-        adv_grid.addWidget(self.blocksize, 0, 1)
-        adv_grid.addWidget(self.wasapi, 0, 2)
-        self._collapse_group_children(
-            advanced_audio,
-            [blocksize_label, self.blocksize, self.wasapi],
-        )
+        adv_grid.addWidget(self.wasapi, 0, 0)
+
         layout.addWidget(advanced_audio)
 
         layout.addWidget(self._build_sine_group(parser))
         layout.addWidget(self._build_spl_group())
         self.update_sweep_voltage_label()
         layout.addWidget(self._build_sweep_group(parser))
+        reference_group = self.detector_groups["Experimental reference detector"]
+        adv_grid.addWidget(reference_group, 1, 0)
+        self._collapse_group_children(advanced_audio, [self.wasapi, reference_group])
         layout.addStretch(1)
 
         self._connect_auto_apply_controls()
@@ -668,18 +664,31 @@ class AudioSetupPane(QWidget):
         self.align = QCheckBox("Align to first marker")
         self.align.setChecked(_parse_bool(_value(parser, "sweep", "align_to_first_marker", "False")))
         self.align.setStyleSheet(toggle_style())
-        self.debug = QCheckBox("Save raw capture for reprocessing")
-        self.debug.setToolTip(
-            "Save raw stereo input and a capture log per position, plus shared "
-            "digital references once per session. Intermediate WAVs are not saved."
-        )
-        self.debug.setChecked(_parse_bool(_value(parser, "sweep", "debug_saves", "False")))
-        self.debug.setStyleSheet(toggle_style())
         self.pre_sil = self._spin(_float_value(parser, "sweep", "pre_sil_ms", 500.0), 0, 60000, " ms", 1)
         self.post_sil = self._spin(_float_value(parser, "sweep", "post_sil_ms", 500.0), 0, 60000, " ms", 1)
         self.taper = self._spin(_float_value(parser, "sweep", "mic_tail_taper_ms", 20.0), 0, 60000, " ms", 1)
         self.h2 = QLineEdit(_normalize_decimal_text(_value(parser, "sweep", "h2_test_db", "None")))
         self.h3 = QLineEdit(_normalize_decimal_text(_value(parser, "sweep", "h3_test_db", "None")))
+        self.max_retries = self._spin(_int_value(parser, "sweep", "max_capture_retries", 3), 1, 10, "", 0)
+        self.max_retries.setFixedWidth(86)
+        self.max_retries.setToolTip(
+            "Maximum capture attempts per measurement point when a detector rejects a capture. "
+            "After exhausting attempts, the scan follows the stop/continue setting below."
+        )
+        self.stop_on_capture_failure = QCheckBox('Stop scan when capture attempts are exhausted')
+        self.stop_on_capture_failure.setChecked(
+            _parse_bool(_value(parser, 'sweep', 'stop_on_capture_failure', 'False')))
+        self.stop_on_capture_failure.setStyleSheet(toggle_style())
+        self.stop_on_capture_failure.setToolTip(
+            'On: stop the scan after a point fails all attempts. '
+            'Off: mark that point as failed and continue to the next point.')
+        self.detector_controls = {}
+        for detector in DEFAULT_DETECTORS:
+            control = QCheckBox(detector.label)
+            control.setChecked(_parse_bool(_value(parser, "sweep", detector.enabled_key, str(detector.default_enabled))))
+            control.setStyleSheet(toggle_style())
+            control.setToolTip(detector.description)
+            self.detector_controls[detector.enabled_key] = control
         self._normalize_decimal_editor(self.h2)
         self._normalize_decimal_editor(self.h3)
         self.naming.setToolTip("Choose the filename format for exported measurements.")
@@ -694,15 +703,17 @@ class AudioSetupPane(QWidget):
         )
         self.post_sil.setToolTip(
             "Record room decay after each sweep for this duration. The same silent "
-            "interval separates repeats; no second wait is added. Choose enough time "
-            "for the room to decay before the next marker. After the final repeat, "
-            "an extra interval of this duration allows for interface latency, "
-            "giving twice this silence at the end of the capture."
+            "interval separates repeats; no extra latency interval is added. "
+            "Interface latency uses part of this interval, leaving less recorded room decay. "
+            "Increase Post Silence if a high-latency driver truncates the sweep or "
+            "leaves too little decay/noise-analysis time."
         )
         fields = [
-            ("Naming", self.naming), ("", self.align), ("", self.debug),
+            ("Naming", self.naming), ("", self.align),
             ("Driver settle time", self.pre_sil), ("Post Silence", self.post_sil),
             ("H2 test dB", self.h2), ("H3 test dB", self.h3),
+            ("Max attempts", self.max_retries),
+            ('', self.stop_on_capture_failure),
         ]
         advanced_children = []
         for index, (label, widget) in enumerate(fields):
@@ -717,6 +728,29 @@ class AudioSetupPane(QWidget):
             else:
                 adv.addWidget(widget, row, col, 1, 2)
                 advanced_children.append(widget)
+        self.detector_groups = {}
+        for group_name in dict.fromkeys(detector.group for detector in DEFAULT_DETECTORS):
+            frame = QGroupBox(group_name)
+            frame.setObjectName("CaptureDetectorGroup")
+            frame.setStyleSheet("QGroupBox#CaptureDetectorGroup { border: 1px solid #bfc8d4; "
+                               "border-radius: 5px; margin-top: 10px; padding-top: 12px; } "
+                               "QGroupBox#CaptureDetectorGroup::title { subcontrol-origin: margin; "
+                               "left: 8px; padding: 0 4px; }")
+            frame_layout = QVBoxLayout(frame)
+            checks = QGridLayout()
+            members = [detector for detector in DEFAULT_DETECTORS if detector.group == group_name]
+            for index, detector in enumerate(members):
+                checks.addWidget(self.detector_controls[detector.enabled_key], index // 3, index % 3)
+            frame_layout.addLayout(checks)
+            description = QLabel("At the start of each measurement set, capture three single-sweep "
+                                 "sequences, verify agreement, and combine "
+                                 "them into a fixed median reference. Standalone and preview captures "
+                                 "do not use this detector.")
+            description.setWordWrap(True)
+            frame_layout.addWidget(description)
+            adv.addWidget(frame, (len(fields) + 2) // 3, 0, 1, 6)
+            advanced_children.append(frame)
+            self.detector_groups[group_name] = frame
         layout.addWidget(advanced)
         action_row = QHBoxLayout()
         action_row.setContentsMargins(0, 2, 0, 0)
@@ -845,11 +879,14 @@ class AudioSetupPane(QWidget):
         immediate_controls = [
             self.in_mic_channel, self.in_loop_channel, self.out_speaker_channel, self.out_ref_channel,
             self.fs, self.wasapi, self.hpf_enable, self.hpf_corr, self.naming,
-            self.align, self.debug, self.loopback_correction,
+            self.align, self.loopback_correction,
+            *self.detector_controls.values(),
+            self.stop_on_capture_failure,
         ]
         commit_controls = [
-            self.blocksize, self.sweep_dur, self.num_sweeps,
+            self.sweep_dur, self.num_sweeps,
             self.hpf_order, self.hpf_cap, self.pre_sil, self.post_sil, self.taper,
+            self.max_retries,
         ]
         for control in immediate_controls:
             if isinstance(control, QComboBox):
@@ -1076,7 +1113,6 @@ class AudioSetupPane(QWidget):
             ("audio", "out_dev_name"): out_name,
             ("audio", "out_dev_hostapi"): out_api,
             ("audio", "fs"): self._combo_data(self.fs),
-            ("audio", "blocksize"): int(self.blocksize.value()),
             ("audio", "wasapi_exclusive"): self.wasapi.isChecked(),
             ("sweep", "naming_convention"): self.naming.currentText(),
             ("sweep", "sweep_dur_s"): self.sweep_dur.value(),
@@ -1091,9 +1127,13 @@ class AudioSetupPane(QWidget):
             ("sweep", "pre_sil_ms"): self.pre_sil.value(),
             ("sweep", "post_sil_ms"): self.post_sil.value(),
             ("sweep", "mic_tail_taper_ms"): self.taper.value(),
-            ("sweep", "debug_saves"): self.debug.isChecked(),
+            ("sweep", "debug_saves"): True,
             ("sweep", "h2_test_db"): _normalize_decimal_text(self.h2.text()),
             ("sweep", "h3_test_db"): _normalize_decimal_text(self.h3.text()),
+            ("sweep", "max_capture_retries"): int(self.max_retries.value()),
+            ('sweep', 'stop_on_capture_failure'): self.stop_on_capture_failure.isChecked(),
+            **{("sweep", key): control.isChecked()
+               for key, control in self.detector_controls.items()},
         }
         try:
             save_config_values(

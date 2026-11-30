@@ -10,7 +10,8 @@ from .logging_config import setup_logging, log_version_info
 from loguru import logger
 
 from . import loader
-from .audio import AudioFactory, IAudio
+from .audio import IAudio
+from .audio_factory import AudioFactory
 from .datatypes import CylindricalPosition
 from .motion_manager import MotionManagerFactory, IMotionManager
 from .scanner import Scanner
@@ -212,6 +213,8 @@ class NearFieldScanner:
         measurement_set_name: str | None = None,
         overwrite: bool = False,
         progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+        detector_callback=None,
+        *, recapture_jobs=None, motion_manager=None,
     ) -> None:
         """
         Take a full set of measurements.
@@ -225,6 +228,8 @@ class NearFieldScanner:
         :param progress_callback: Optional callback invoked when progress updates occur.
         :return: None
         """
+        if recapture_jobs is not None and (not recapture_jobs or motion_manager is None):
+            raise ValueError('Re-capture requires a nonempty queue and its motion manager')
         self._measurement_pause_requested.clear()
         self._measurement_stop_requested.clear()
         self._measurement_running = True
@@ -236,10 +241,12 @@ class NearFieldScanner:
         stopped_early = False
         failure_exc: Exception | None = None
 
+        manager = motion_manager if motion_manager is not None else self._measurement_motion_manager
+        recapturing = recapture_jobs is not None
         # 1. Setup this measurement set's output directory
         session_name = self._safe_measurement_set_name(measurement_set_name)
         measurement_dir = self._measurement_set_dir()
-        if measurement_dir.exists() and overwrite:
+        if measurement_dir.exists() and overwrite and not recapturing:
             shutil.rmtree(measurement_dir)
         measurement_dir.mkdir(parents=True, exist_ok=True)
 
@@ -259,14 +266,18 @@ class NearFieldScanner:
         log_version_info(log_env=False)
 
         # 4. Update audio paths and position log path
-        if hasattr(self._audio, 'set_session_directory'):
-            self._audio.set_session_directory(measurement_dir)
-
         try:
-            self._clear_position_log()
+            if hasattr(self._audio, 'set_session_directory'):
+                self._audio.set_session_directory(measurement_dir if not recapturing else
+                    measurement_dir / recapture_jobs[0]['folder'])
+            if hasattr(self._audio, 'set_detector_observer'):
+                self._audio.set_detector_observer(detector_callback)
+            if not recapturing:
+                self._clear_position_log()
 
-            self._measurement_motion_manager.move_to_safe_starting_radius()
-            total = self._measurement_motion_manager.total_points()
+            total = manager.total_points()
+            if recapturing and total != len(recapture_jobs):
+                raise ValueError('Re-capture motion queue does not match the selected points')
             started_at = time.monotonic()
             self._emit_measurement_progress(
                 progress_callback,
@@ -277,13 +288,26 @@ class NearFieldScanner:
                 eta_seconds=eta_seconds,
                 elapsed_seconds=elapsed_seconds,
             )
-            while not self._measurement_motion_manager.ready():
+            from .capture_detection import DetectorPreparationCancelled
+            if hasattr(self._audio, 'begin_measurement_set'):
+                try:
+                    self._audio.begin_measurement_set(self._wait_while_measurement_paused)
+                except DetectorPreparationCancelled:
+                    stopped_early = True
+                    logger.info('Measurement set stopped while preparing detectors.')
+            # Validate the reference before any motion, including the initial
+            # safe-radius move. A stopped preparation must not trigger parking.
+            if stopped_early or not self._wait_while_measurement_paused():
+                stopped_early = True
+                return
+            manager.move_to_safe_starting_radius()
+            while not stopped_early and not manager.ready():
                 if not self._wait_while_measurement_paused():
                     logger.info("Measurement set stopped before next point.")
                     stopped_early = True
                     break
 
-                self._measurement_motion_manager.next()
+                manager.next()
 
                 if self._measurement_stop_requested.is_set():
                     logger.info("Measurement set stopped after current move.")
@@ -295,29 +319,106 @@ class NearFieldScanner:
                 logger.info(f"Measuring point {current} of {total}... {progress:.1f}% complete")
 
                 position = self._scanner.get_position()
-                self._append_position_to_file(position)
+                if recapturing:
+                    from .review_attempts import coordinates
+                    import numpy as np
+                    job = recapture_jobs[current-1]
+                    expected, _ = coordinates(job['filename'])
+                    actual = np.array([position.r()*np.cos(np.radians(position.t())),
+                                       position.r()*np.sin(np.radians(position.t())), position.z()])/1000
+                    if np.linalg.norm(actual-expected) > .0005:
+                        raise ValueError('Scanner did not reach the requested re-capture coordinate')
+                else:
+                    self._append_position_to_file(position)
                 self._update_audio_position_callback(position)
 
-                self._audio.measure_ir(position, session_name)
+                pos_dict = {"r": position.r(), "phi": position.t(), "z": position.z()}
+
+                # Emit progress immediately when arriving at the next point so the GUI
+                # highlights it before the measurement completes
+                self._emit_measurement_progress(
+                    progress_callback,
+                    "point_started",
+                    current,
+                    total,
+                    position=pos_dict,
+                    timestamp=time.monotonic(),
+                    eta_seconds=eta_seconds,
+                    elapsed_seconds=elapsed_seconds,
+                )
+
+                try:
+                    if recapturing:
+                        from .review_attempts import safe_path, complete_attempt
+                        from .review_capture import full_ir_path
+                        output = safe_path(measurement_dir, job['folder'])
+                        self._audio.set_capture_output_directory(output)
+                        try:
+                            result = self._audio.capture_ir(output/job['filename'],
+                                full_ir_path(output, job), include_debug_artifacts=False)
+                        except Exception as error:
+                            complete_attempt(measurement_dir, job, error=str(error))
+                            raise
+                        complete_attempt(measurement_dir, job, dict(result, measured_position=pos_dict))
+                    else:
+                        result = self._audio.measure_ir(position, session_name)
+                except DetectorPreparationCancelled:
+                    stopped_early = True
+                    break
                 timestamp = time.monotonic()
                 if started_at is not None:
                     elapsed_seconds = timestamp - started_at
                 if started_at is not None and total > 0 and current >= 2:
                     seconds_per_point = (timestamp - started_at) / current
                     eta_seconds = seconds_per_point * max(0, total - current)
-                self._emit_measurement_progress(
-                    progress_callback,
-                    "point_complete",
-                    current,
-                    total,
-                    position={"r": position.r(), "phi": position.t(), "z": position.z()},
-                    timestamp=timestamp,
-                    eta_seconds=eta_seconds,
-                    elapsed_seconds=elapsed_seconds,
-                )
 
-            self._measurement_motion_manager.reset()
-            self._measurement_motion_manager.move_to_park_position()
+                # Check if the measurement failed (e.g., dropout retries exhausted)
+                if result.get("error") and not recapturing:
+                    from .review_attempts import register_missing
+                    filename = self._audio.naming_convention.build_ir_path(position, measurement_dir, session_name).name
+                    register_missing(measurement_dir, filename, (position.r(), position.t(), position.z()), result['error'])
+                if result.get("error"):
+                    failure_action = ('stopping scan' if result.get('stop_scan') is True
+                                      else 'skipping to next point')
+                    logger.warning(
+                        f"Point {current}/{total} failed: {result['error']}, "
+                        f"{failure_action}")
+                    self._emit_measurement_progress(
+                        progress_callback,
+                        "point_failed",
+                        current,
+                        total,
+                        position=pos_dict,
+                        timestamp=timestamp,
+                        eta_seconds=eta_seconds,
+                        elapsed_seconds=elapsed_seconds,
+                        error=result["error"],
+                    )
+                    if result.get('stop_scan') is True:
+                        stopped_early = True
+                        logger.info('Stopping scan after capture attempts were exhausted.')
+                        break
+                else:
+                    retries = result.get("retries", 0)
+                    if retries > 0:
+                        logger.info(
+                            f"Point {current}/{total} succeeded after {retries} retry(ies)")
+                    self._emit_measurement_progress(
+                        progress_callback,
+                        "point_complete",
+                        current,
+                        total,
+                        position=pos_dict,
+                        timestamp=timestamp,
+                        eta_seconds=eta_seconds,
+                        elapsed_seconds=elapsed_seconds,
+                        retries=retries,
+                    )
+
+            if recapturing and not stopped_early and current != len(recapture_jobs):
+                raise ValueError('Re-capture motion queue ended before all selected points were reached')
+            manager.reset()
+            manager.move_to_park_position()
 
         except Exception as exc:
             failure_exc = exc
@@ -325,6 +426,10 @@ class NearFieldScanner:
             raise
 
         finally:
+            if hasattr(self._audio, 'set_detector_observer'):
+                self._audio.set_detector_observer(None)
+            if hasattr(self._audio, 'end_measurement_set'):
+                self._audio.end_measurement_set()
             if failure_exc is not None:
                 self._emit_measurement_progress(
                     progress_callback,
@@ -348,10 +453,13 @@ class NearFieldScanner:
                     total,
                     eta_seconds=finished_eta,
                     elapsed_seconds=elapsed_seconds,
+                    stopped_early=stopped_early,
                 )
             self._measurement_running = False
             self._measurement_pause_requested.clear()
             self._measurement_stop_requested.clear()
+            if recapturing:
+                self._audio.set_capture_output_directory(measurement_dir)
             # 5. Cleanup: Restore paths and remove session log sink
             if failure_exc is not None:
                 logger.error(f"Measurement set {session_name} failed: {failure_exc}")
@@ -374,6 +482,8 @@ class NearFieldScanner:
         elapsed_seconds: float = 0.0,
         error: str | None = None,
         exception: Exception | None = None,
+        retries: int | None = None,
+        stopped_early: bool = False,
     ) -> None:
         """
         Record and emit a measurement progress update.
@@ -382,7 +492,7 @@ class NearFieldScanner:
         user-provided callback function if one was supplied.
 
         :param progress_callback: Optional callback receiving a copy of the progress dictionary.
-        :param status: Current status string (e.g., 'started', 'point_complete', 'finished', 'failed').
+        :param status: Current status string (e.g., 'started', 'point_complete', 'point_failed', 'finished', 'failed').
         :param current: Number of points measured so far.
         :param total: Total number of points in the measurement set.
         :param position: Optional position dict with 'r', 'phi', 'z' keys (cylindrical coords in mm/deg).
@@ -391,6 +501,7 @@ class NearFieldScanner:
         :param elapsed_seconds: Elapsed time in seconds since measurement started.
         :param error: Optional error description string if failed.
         :param exception: Optional Exception instance if failed.
+        :param retries: Number of retries used for this point (0 = first try succeeded).
         :return: None
         """
         event: dict[str, Any] = {
@@ -407,6 +518,10 @@ class NearFieldScanner:
             event["error"] = error
         if exception is not None:
             event["exception"] = exception
+        if retries is not None:
+            event["retries"] = retries
+        if stopped_early:
+            event['stopped_early'] = True
         with self._measurement_progress_lock:
             self._measurement_progress = dict(event)
         if progress_callback is None:

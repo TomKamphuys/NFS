@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nfs"
-version = "0.4.5"
+version = "0.5.0"
 description = "Near Field Scanner utilities and CLI"
 readme = "README.md"
 requires-python = "==3.13.5"
@@ -24,6 +24,7 @@ dependencies = [
   "matplotlib>=3.9",
   "plotly",
   "scipy",
+  "threadpoolctl>=3.6",
   "loguru",
   "grbl-streamer>=2.0.2",
   "sounddevice>=0.5.3",
@@ -49,7 +50,7 @@ spherical_arcs_random = "nfs.plugins.spherical_measurement_points_arcs_random:re
 file = "nfs.plugins.file_measurement_points:register"
 
 [project.entry-points."nfs.audio"]
-mock_interface = "nfs.audio:MockInterfaceAudio"
+mock_interface = "nfs.audio_mock:MockInterfaceAudio"
 
 [project.entry-points."nfs.motion_managers"]
 cylindrical = "nfs.motion_manager:CylindricalMeasurementMotionManager"
