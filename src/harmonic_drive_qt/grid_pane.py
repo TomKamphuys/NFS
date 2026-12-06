@@ -21,6 +21,7 @@ from grid_generator.path_plan import plan_path
 
 from .backend import BackendManager, Worker
 from .styles import light_combo, primary_button, toggle_style
+from .widgets import FlowLayout
 from .qt_compat import (
     QCheckBox,
     QComboBox,
@@ -48,6 +49,7 @@ from .qt_compat import (
 )
 
 GRID_IMAGE_DIR = Path(__file__).resolve().parents[1] / "grid_generator" / "images_grid_gen"
+SECTION_HEADING_STYLE = "font-size: 14px; font-weight: bold; color: #1e293b; border: none;"
 
 
 def _normalize_decimal_text(value: str) -> str:
@@ -152,7 +154,7 @@ class GridGeneratorPane(QWidget):
     def _build_ui(self) -> None:
         self.setStyleSheet("background-color: #ffffff;")
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 0, 12, 16)
+        root.setContentsMargins(6, 0, 0, 16)
         root.setSpacing(16)
         
         scroll = QScrollArea()
@@ -177,48 +179,27 @@ class GridGeneratorPane(QWidget):
         gen_card = QFrame()
         gen_card.setObjectName("Card")
         gen_layout = QVBoxLayout(gen_card)
-        gen_layout.setContentsMargins(20, 20, 20, 20)
+        gen_layout.setContentsMargins(20, 16, 20, 12)
+        gen_layout.setSpacing(4)
         
         title = QLabel("Grid Generation & Planning")
-        title.setStyleSheet("font-size: 20px; font-weight: 800; color: #000000; border: none;")
+        title.setStyleSheet(SECTION_HEADING_STYLE)
         gen_layout.addWidget(title)
         
-        subtitle = QLabel("Measurement Grid Waypoints - Jog to position and click 'SET'")
-        subtitle.setStyleSheet("font-size: 14px; font-weight: bold; color: #1e293b; border: none; margin-top: 8px;")
-        gen_layout.addWidget(subtitle)
-        
-        desc = QLabel("Top and Bottom waypoints define the measurement cylinder, or the advanced grid settings can be used directly.")
-        desc.setStyleSheet("color: #64748b; font-size: 12px; border: none;")
-        desc.setWordWrap(True)
-        gen_layout.addWidget(desc)
-        gen_layout.addSpacing(12)
-        
-        # Build advanced settings first so num_points and az_density are available
         advanced_settings = self._build_settings_group()
-
-        form_block = QVBoxLayout()
-        form_block.setSpacing(8)
-        form_row = QHBoxLayout()
-        form_row.setSpacing(4)
-
-        left_col = QVBoxLayout()
-        right_col = QVBoxLayout()
-        left_col.setSpacing(6)
-        right_col.setSpacing(6)
-
-        left_col.addWidget(self._build_waypoint_row("Top Waypoint:", "top", "waypoint_top.png"))
-        left_col.addWidget(self._build_waypoint_row("Bot Waypoint:", "bottom", "waypoint_bottom.png"))
-
-        right_col.addWidget(self._labeled_stat("Total Points", self.num_points))
-        right_col.addWidget(self._labeled_stat("Azimuth Density Ratio", self.az_density))
-        right_col.addStretch(1)
-
-        form_row.addLayout(left_col, 1)
-        form_row.addLayout(right_col, 1)
-        form_row.setAlignment(Qt.AlignmentFlag.AlignTop)
-        form_block.addLayout(form_row)
-        form_block.addWidget(advanced_settings)
-        gen_layout.addLayout(form_block)
+        main_settings = QHBoxLayout()
+        main_settings.setSpacing(8)
+        stats = (
+            self._labeled_stat("Total Points", self.num_points),
+            self._labeled_stat("Azimuth Density Ratio", self.az_density),
+        )
+        field_width = max(field.sizeHint().width() for field in stats)
+        for field in stats:
+            field.setFixedWidth(field_width)
+            main_settings.addWidget(field)
+        main_settings.addStretch(1)
+        gen_layout.addLayout(main_settings)
+        gen_layout.addWidget(advanced_settings)
 
         generate = QPushButton("GENERATE & PLAN PATH")
         primary_button(generate)
@@ -245,8 +226,9 @@ class GridGeneratorPane(QWidget):
         self.scrub = QSlider(Qt.Orientation.Horizontal)
         self.scrub.setRange(0, 0)
         self.scrub.setStyleSheet("border: none;")
+        self.scrub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.scrub.valueChanged.connect(self._set_current_index)
-        scrub_row.addWidget(self.scrub)
+        scrub_row.addWidget(self.scrub, 1)
         play_layout.addLayout(scrub_row)
         
         play_layout.addLayout(self._build_viewer_controls())
@@ -380,45 +362,50 @@ class GridGeneratorPane(QWidget):
         dut_card = QFrame()
         dut_card.setObjectName("Card")
         dut_layout = QVBoxLayout(dut_card)
-        dut_layout.setContentsMargins(20, 20, 20, 20)
+        dut_layout.setContentsMargins(12, 12, 12, 12)
 
-        title = QLabel("DUT Properties")
-        title.setStyleSheet("font-size: 20px; font-weight: 800; color: #000000; border: none;")
-        dut_layout.addWidget(title)
+        form_row = QGridLayout()
+        form_row.setHorizontalSpacing(6)
+        form_row.setVerticalSpacing(4)
+        for column, (heading, note) in enumerate((
+            ("DUT Volume", "The volume the DUT occupies. Used to define the no-fly zone "
+                           "and build the measurement cylinder."),
+            ("DUT Geometry", "Defines key geometry such as driver and baffle positions."),
+        )):
+            title = QLabel(heading)
+            title.setStyleSheet(SECTION_HEADING_STYLE)
+            description = QLabel(note)
+            description.setStyleSheet("color: #64748b; font-size: 12px; border: none;")
+            description.setWordWrap(True)
+            description.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            form_row.addWidget(title, 0, column)
+            form_row.addWidget(description, 1, column, Qt.AlignmentFlag.AlignTop)
+            form_row.setColumnStretch(column, 1)
 
-        subtitle = QLabel("DUT Waypoints - Defines the Cylindrical No-Fly Zone and Reference Points")
-        subtitle.setStyleSheet("font-size: 14px; font-weight: bold; color: #1e293b; border: none; margin-top: 8px;")
-        dut_layout.addWidget(subtitle)
-
-        desc = QLabel(
-            "Jog to position and click 'SET' or enter coordinates. Top and Bottom waypoints determine "
-            "the cylindrical keep-out volume. Tweeter, Ref Origin, baffle corners, and additional points "
-            "help visualise exported response data."
-        )
-        desc.setStyleSheet("color: #64748b; font-size: 12px; border: none;")
-        desc.setWordWrap(True)
-        dut_layout.addWidget(desc)
-        dut_layout.addSpacing(12)
-
-        form_row = QHBoxLayout()
-        form_row.setSpacing(4)
         left_col = QVBoxLayout()
         right_col = QVBoxLayout()
         left_col.setSpacing(6)
         right_col.setSpacing(6)
 
-        left_col.addWidget(self._build_dut_waypoint_row("Top Waypoint:", "top", "waypoint_top.png"))
-        left_col.addWidget(self._build_dut_waypoint_row("Bot Waypoint:", "bottom", "waypoint_bottom.png"))
-        left_col.addWidget(self._build_dut_waypoint_row("Tweeter Point:", "tweeter", "tweeter_point.png"))
-
-        right_col.addWidget(self._build_dut_waypoint_row("Ref Origin:", "ref_origin"))
-        right_col.addWidget(self._build_dut_waypoint_row("Baffle Bot L:", "baffle_bot_l"))
-        right_col.addWidget(self._build_dut_waypoint_row("Baffle Top L:", "baffle_top_l"))
-        right_col.addWidget(self._build_dut_waypoint_row("Baffle Top R:", "baffle_top_r"))
+        for column, waypoints in (
+            (left_col, (
+                ("Top Waypoint", "top", "waypoint_top.png"),
+                ("Bot Waypoint", "bottom", "waypoint_bottom.png"),
+            )),
+            (right_col, (
+                ("Tweeter Point", "tweeter", "tweeter_point.png"),
+                ("Ref Origin", "ref_origin", None),
+                ("Baffle Bot L", "baffle_bot_l", None),
+                ("Baffle Top L", "baffle_top_l", None),
+                ("Baffle Top R", "baffle_top_r", None),
+            )),
+        ):
+            for title, key, image in waypoints:
+                column.addWidget(self._build_dut_waypoint_row(title, key, image))
 
         self.extra_positions_layout = QVBoxLayout()
         self.extra_positions_layout.setSpacing(6)
-        left_col.addLayout(self.extra_positions_layout)
+        right_col.addLayout(self.extra_positions_layout)
         for position in self.pending_extra_positions:
             self._add_extra_position_to_dut(position)
 
@@ -442,14 +429,15 @@ class GridGeneratorPane(QWidget):
         extra_lbl.setStyleSheet("font-weight: bold; border: none;")
         extra_row.addWidget(extra_lbl)
         extra_row.addStretch(1)
-        left_col.addWidget(extra_widget)
         left_col.addStretch(1)
-
         right_col.addStretch(1)
 
-        form_row.addLayout(left_col, 1)
-        form_row.addLayout(right_col, 1)
-        form_row.setAlignment(Qt.AlignmentFlag.AlignTop)
+        form_row.addLayout(left_col, 2, 0)
+        form_row.addLayout(right_col, 2, 1)
+        required_note = QLabel("* Required")
+        required_note.setStyleSheet("color: #64748b; font-size: 11px; border: none;")
+        form_row.addWidget(required_note, 3, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form_row.addWidget(extra_widget, 3, 1)
         dut_layout.addLayout(form_row)
         return dut_card
 
@@ -457,30 +445,36 @@ class GridGeneratorPane(QWidget):
         w = QWidget()
         w.setStyleSheet("background: #fbfdff; border: 1px solid #e2e8f0; border-radius: 4px;")
         layout = QHBoxLayout(w)
-        layout.setContentsMargins(8, 5, 8, 5)
-        layout.setSpacing(8)
+        layout.setContentsMargins(5, 4, 5, 4)
+        layout.setSpacing(4)
         w.setFixedHeight(58)
+        w.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         label_box = QVBoxLayout()
         label_box.setSpacing(1)
-        lbl = QLabel(title.rstrip(":"))
+        is_volume = key in ("top", "bottom")
+        suffix = " *" if is_volume or key == "tweeter" else ""
+        lbl = QLabel(title + suffix)
         lbl.setStyleSheet("font-weight: bold; font-size: 12px; color: #0f172a; border: none;")
-        lbl.setFixedWidth(104)
+        lbl.ensurePolished()
+        titles = ("Top Waypoint *", "Bot Waypoint *") if is_volume else ("Tweeter Point *",)
+        lbl.setFixedWidth(max(lbl.fontMetrics().horizontalAdvance(text) for text in titles) + 2)
         diagram = DiagramLabel("DIAGRAM", self._diagram_path(help_image))
         diagram.setStyleSheet("font-weight: bold; font-size: 9px; color: #3978bd; border: none;")
-        diagram.setFixedWidth(104)
         label_box.addWidget(lbl)
         label_box.addWidget(diagram)
         layout.addLayout(label_box)
+        layout.addSpacing(6)
 
-        r, phi, z = self.dut_inputs[key] if key in ("top", "bottom") else self.waypoint_inputs[key]
+        r, phi, z = self.dut_inputs[key] if is_volume else self.waypoint_inputs[key]
 
-        for name, spin in [("Radius (mm)", r), ("Phi (deg)", phi), ("Height (mm)", z)]:
+        for name, spin in [("R (mm)", r), ("Phi (deg)", phi), ("Z (mm)", z)]:
             sl = QVBoxLayout()
             sl.setSpacing(0)
             sl_lbl = QLabel(name)
             sl_lbl.setStyleSheet("color: #64748b; font-size: 10px; font-weight: 800; border: none;")
-            spin.setMinimumWidth(72)
+            spin.setMinimumWidth(62)
+            spin.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             spin.setStyleSheet("border: none; border-bottom: 1px solid #cbd5e1; background: transparent; font-size: 12px;")
             sl.addWidget(sl_lbl)
             sl.addWidget(spin)
@@ -488,7 +482,7 @@ class GridGeneratorPane(QWidget):
 
         btn = QPushButton("SET")
         primary_button(btn)
-        btn.setFixedSize(62, 32)
+        btn.setFixedSize(46, 30)
         btn.clicked.connect(lambda _=False, k=key: self._set_dut_waypoint_from_scanner(k))
         layout.addWidget(btn)
         return w
@@ -643,21 +637,25 @@ class GridGeneratorPane(QWidget):
         return w
         
     def _labeled_stat(self, label: str, widget: QWidget) -> QWidget:
-        w = QWidget()
-        w.setStyleSheet("border: 1px solid #cbd5e1; border-radius: 4px; padding: 4px;")
-        w.setFixedHeight(58)
-        layout = QVBoxLayout(w)
+        field = QFrame()
+        field.setObjectName("GridStatField")
+        field.setStyleSheet("QFrame#GridStatField { border: 1px solid #cbd5e1; border-radius: 4px; }")
+        field.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        layout = QVBoxLayout(field)
         layout.setContentsMargins(8, 4, 8, 4)
-        layout.setSpacing(0)
-        lbl = QLabel(label)
-        lbl.setStyleSheet("color: #64748b; font-size: 10px; border: none;")
-        widget.setStyleSheet("border: none; background: transparent; font-weight: bold; color: #334155;")
-        layout.addWidget(lbl)
+        layout.setSpacing(2)
+        caption = QLabel(label)
+        caption.setStyleSheet("color: #64748b; font-size: 10px; border: none; padding: 0;")
+        widget.setStyleSheet("border: none; background: transparent; font-weight: bold; "
+                             "color: #334155; padding: 0; min-height: 0;")
+        layout.addWidget(caption)
         layout.addWidget(widget)
-        return w
+        return field
 
     def _build_settings_group(self) -> QWidget:
         w = QGroupBox("Advanced grid settings")
+        w.setObjectName("AdvancedGridSettings")
+        w.setStyleSheet("QGroupBox#AdvancedGridSettings { padding-top: 4px; font-size: 14px; }")
         self.advanced_settings_group = w
         w.setCheckable(True)
         w.setChecked(False)
@@ -716,8 +714,10 @@ class GridGeneratorPane(QWidget):
             ("Z Rotation", self.z_rotation), ("Side Snake Start", self.snake_start),
         ]
         
+        grid.addWidget(self._build_waypoint_row("Top Waypoint:", "top", "waypoint_top.png"), 0, 0, 1, 4)
+        grid.addWidget(self._build_waypoint_row("Bot Waypoint:", "bottom", "waypoint_bottom.png"), 1, 0, 1, 4)
         for index, (label, widget) in enumerate(fields):
-            row = index // 4
+            row = 2 + index // 4
             col = index % 4
             grid.addWidget(self._settings_field(label, widget), row, col)
 
@@ -728,7 +728,7 @@ class GridGeneratorPane(QWidget):
             checkbox.setStyleSheet(toggle_style() + "QCheckBox { font-weight: 700; }")
             toggle_row.addWidget(checkbox)
         toggle_row.addStretch(1)
-        grid.addLayout(toggle_row, 4, 0, 1, 4)
+        grid.addLayout(toggle_row, 6, 0, 1, 4)
         for col in range(4):
             grid.setColumnStretch(col, 1)
         
@@ -750,9 +750,8 @@ class GridGeneratorPane(QWidget):
 
 
 
-    def _build_viewer_controls(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(4)
+    def _build_viewer_controls(self) -> FlowLayout:
+        controls = FlowLayout()
         
         btn_style = "QPushButton { border: 1px solid #8bb8e6; border-radius: 3px; padding: 4px 6px; background: white; font-weight: bold; color: #3978bd; }"
         
@@ -814,25 +813,15 @@ class GridGeneratorPane(QWidget):
         more.setStyleSheet(btn_style)
         more.clicked.connect(lambda: self._toggle_viewer_more_popup(more))
 
-        for widget in (
-            rewind, step_back, self.play_button, step_fwd, QLabel("Rate:"), self.rate,
-            top, front, side, self.ortho, self.bounds,
-        ):
-            if isinstance(widget, QLabel):
-                widget.setStyleSheet("font-weight: bold; border: none;")
-            row.addWidget(widget)
-        row.addSpacing(12)
-        for widget in (QLabel("Rot:"), self.rot_angle, rotate, more):
-            if isinstance(widget, QLabel):
-                widget.setStyleSheet("font-weight: bold; border: none;")
-            row.addWidget(widget)
-        row.addStretch(1)
-        return row
+        for widget in (rewind, step_back, self.play_button, step_fwd, top, front, side,
+                       self.ortho, self.bounds, rotate, more):
+            controls.addWidget(widget)
+        return controls
 
     def _toggle_viewer_more_popup(self, anchor: QWidget) -> None:
-        if self.viewer_more_popup is not None:
-            self.viewer_more_popup.close()
-            self.viewer_more_popup = None
+        previous_popup = self.viewer_more_popup
+        if previous_popup is not None and previous_popup.isVisible():
+            previous_popup.close()
             return
 
         popup = QFrame(self, Qt.WindowType.Popup)
@@ -864,15 +853,16 @@ class GridGeneratorPane(QWidget):
         readout = QCheckBox("Readout")
         readout.setChecked(bool(self.engine.show_readout))
         readout.stateChanged.connect(lambda state: self.engine.toggle_readout(bool(state)))
-        grid = QCheckBox("Grid")
-        grid.setChecked(self.grid.isChecked())
-        grid.stateChanged.connect(lambda state: self.grid.setChecked(bool(state)))
-        self.grid.stateChanged.connect(lambda state, checkbox=grid: checkbox.setChecked(bool(state)))
-        layout.addWidget(fade_hist, 2, 0, 1, 3)
-        layout.addWidget(readout, 3, 0, 1, 3)
-        layout.addWidget(grid, 4, 0, 1, 3)
+        layout.addWidget(QLabel("Rate"), 2, 0)
+        layout.addWidget(self.rate, 2, 1, 1, 2)
+        layout.addWidget(QLabel("Rotation Angle"), 3, 0)
+        layout.addWidget(self.rot_angle, 3, 1, 1, 2)
+        layout.addWidget(fade_hist, 4, 0, 1, 3)
+        layout.addWidget(readout, 5, 0, 1, 3)
+        layout.addWidget(self.grid, 6, 0, 1, 3)
 
-        popup.destroyed.connect(lambda _=None: setattr(self, "viewer_more_popup", None))
+        if previous_popup is not None:
+            previous_popup.deleteLater()
         popup.adjustSize()
         popup.move(anchor.mapToGlobal(anchor.rect().bottomLeft()))
         popup.show()
@@ -931,7 +921,7 @@ class GridGeneratorPane(QWidget):
         return values  # type: ignore[return-value]
 
     def _add_extra_position_to_dut(self, saved: dict | None = None) -> None:
-        """Add an extra position row to the DUT Volume card."""
+        """Add an extra position row to the DUT Geometry column."""
         saved = saved or {}
         name = QLineEdit(str(saved.get("name") or f"point_{len(self.extra_position_rows) + 1}"))
         r = self._spin(float(_normalize_decimal_text(str(saved.get("r") or 0.0))), -2000, 2000, "")
@@ -941,26 +931,27 @@ class GridGeneratorPane(QWidget):
         w = QWidget()
         w.setStyleSheet("background: #fbfdff; border: 1px solid #e2e8f0; border-radius: 4px;")
         l = QHBoxLayout(w)
-        l.setContentsMargins(8, 5, 8, 5)
-        l.setSpacing(8)
+        l.setContentsMargins(5, 4, 5, 4)
+        l.setSpacing(4)
         w.setFixedHeight(58)
 
         name_box = QVBoxLayout()
         name_box.setSpacing(1)
         name_label = QLabel("Name")
         name_label.setStyleSheet("color: #64748b; font-size: 10px; font-weight: 800; border: none;")
-        name.setFixedWidth(88)
+        name.setFixedWidth(84)
         name.setStyleSheet("background: transparent; border: none; border-bottom: 1px solid #cbd5e1; font-weight: bold; font-size: 12px;")
         name_box.addWidget(name_label)
         name_box.addWidget(name)
         l.addLayout(name_box)
 
-        for field_label, spin in (("Radius (mm)", r), ("Phi (deg)", phi), ("Height (mm)", z)):
+        for field_label, spin in (("R (mm)", r), ("Phi (deg)", phi), ("Z (mm)", z)):
             spin_box = QVBoxLayout()
             spin_box.setSpacing(0)
             lbl = QLabel(field_label)
             lbl.setStyleSheet("color: #64748b; font-size: 10px; font-weight: 800; border: none;")
-            spin.setMinimumWidth(72)
+            spin.setMinimumWidth(62)
+            spin.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             spin.setStyleSheet("border: none; border-bottom: 1px solid #cbd5e1; background: transparent; font-size: 12px;")
             spin_box.addWidget(lbl)
             spin_box.addWidget(spin)
@@ -968,7 +959,7 @@ class GridGeneratorPane(QWidget):
 
         btn = QPushButton("SET")
         primary_button(btn)
-        btn.setFixedSize(62, 32)
+        btn.setFixedSize(46, 30)
         btn.clicked.connect(lambda _=False, row={"r": r, "phi": phi, "z": z}: self._set_extra_position_from_scanner(row))
         l.addWidget(btn)
 
@@ -1140,6 +1131,10 @@ class GridGeneratorPane(QWidget):
             bot_crit_pos=bottom,
         )
         output_path = self._output_path()
+        from nfs.dataset import locked_project
+        if locked_project(project.get_project_dir()):
+            QMessageBox.warning(self, "Locked measurement project", "Save the settings as a new project before generating a grid.")
+            return
         output_path.parent.mkdir(parents=True, exist_ok=True)
         planned = plan_path(
             generated,
@@ -1374,7 +1369,6 @@ class GridGeneratorPane(QWidget):
             pass
         if self.viewer_more_popup is not None:
             self.viewer_more_popup.close()
-            self.viewer_more_popup = None
 
         previous_input = self.current_viewer_input
         self.viewer_backend = backend

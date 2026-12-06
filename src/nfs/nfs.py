@@ -268,8 +268,9 @@ class NearFieldScanner:
         # 4. Update audio paths and position log path
         try:
             if hasattr(self._audio, 'set_session_directory'):
-                self._audio.set_session_directory(measurement_dir if not recapturing else
-                    measurement_dir / recapture_jobs[0]['folder'])
+                self._audio.set_session_directory(measurement_dir)
+                if recapturing:
+                    self._audio.set_capture_output_directory(measurement_dir / recapture_jobs[0]['folder'])
             if hasattr(self._audio, 'set_detector_observer'):
                 self._audio.set_detector_observer(detector_callback)
             if not recapturing:
@@ -354,8 +355,9 @@ class NearFieldScanner:
                         output = safe_path(measurement_dir, job['folder'])
                         self._audio.set_capture_output_directory(output)
                         try:
-                            result = self._audio.capture_ir(output/job['filename'],
-                                full_ir_path(output, job), include_debug_artifacts=False)
+                            archived = job.get('archived', job['filename'])
+                            result = self._audio.capture_ir(output/archived,
+                                full_ir_path(output, dict(filename=archived)), include_debug_artifacts=False)
                         except Exception as error:
                             complete_attempt(measurement_dir, job, error=str(error))
                             raise

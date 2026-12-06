@@ -17,6 +17,8 @@ import sys
 import threading
 import time
 import uuid
+
+from .numbered_paths import reserve_directory
 from dataclasses import replace
 from abc import ABC, abstractmethod
 from contextlib import ExitStack, contextmanager
@@ -50,7 +52,7 @@ from .audio_signals import (MarkerGenerator, SweepGenerator, HarmonicInjector,
                             ProtectionFilter, _full_inverse, SINE_RMS_FROM_PEAK,
                             _LINEAR_IR_ORIGIN_SAMPLE, _EXPORT_FADE_FRACTION)
 from .sweep_to_ir import (SweepToIR, DSPVerificationTool, CaptureAlignmentError,
-                          AlignmentEngine, DeconvolutionEngine)
+                          AlignmentEngine, DeconvolutionEngine, MeasurementSetFilters)
 from .audio_capture import AudioCapture
 from .audio_capture import (_set_realtime_priority,
                             _asio_thread_context,
@@ -154,6 +156,8 @@ class Audio(IAudio):
         self.detectors = tuple(DEFAULT_DETECTORS if detectors is None else detectors)
         self._detector_state = {}
         self._measurement_set_active = False
+        self._measurement_filters = None
+        self._archived_correction_sources = set()
         self._detector_observer = None
         self._detector_should_continue = None
         self._disabled_detectors = set()
@@ -181,6 +185,8 @@ class Audio(IAudio):
         # The app starts a fresh session for a scan or standalone measurement.
         # Direct API users also have a default session until they set a directory.
         self._reference_session_id = uuid.uuid4().hex
+        self._reference_directory = None
+        self._reference_names = {}
 
         self._log_config()
 
@@ -215,12 +221,19 @@ class Audio(IAudio):
         """
         self.end_measurement_set()
         self._reference_session_id = uuid.uuid4().hex
+        self._reference_directory = None
+        self._reference_names = {}
         self.set_capture_output_directory(session_path)
+        self._reference_root = self.debug_dir
+        from .dataset import locked_project
+        self._locked_reference = (self.debug_dir / "reference.npz" if Path(session_path).name == "measurement_set"
+                                  and locked_project(Path(session_path).parent) else None)
         logger.debug(f"Audio session directory updated to: {session_path}")
 
     def begin_measurement_set(self, should_continue=None) -> None:
         self.end_measurement_set()
         self._detector_should_continue = should_continue
+        self.capture_engine.sweep_cache = {}
 
         def acquire(num_sweeps=None):
             if should_continue is not None and not should_continue():
@@ -239,14 +252,22 @@ class Audio(IAudio):
 
         # Prepare into a temporary dictionary: an incomplete reference is never
         # made available to measurements if acquisition or validation fails.
-        state = prepare_detectors(self.detectors, DetectorSession(
-            self.hw['fs'], self.cap, acquire, self._notify_detector,
-            self._detector_observer is not None, self._capture_duration_s(), self._disabled_detectors,
-            single_capture_duration_s=self._capture_duration_s(num_sweeps=1)))
+        try:
+            state = prepare_detectors(self.detectors, DetectorSession(
+                self.hw['fs'], self.cap, acquire, self._notify_detector,
+                self._detector_observer is not None, self._capture_duration_s(), self._disabled_detectors,
+                single_capture_duration_s=self._capture_duration_s(num_sweeps=1)))
+        except BaseException:
+            self.end_measurement_set()
+            raise
+        self._measurement_filters = MeasurementSetFilters()
         self._detector_state = state
         self._measurement_set_active = True
 
     def end_measurement_set(self) -> None:
+        self.capture_engine.sweep_cache = None
+        self._measurement_filters = None
+        self._archived_correction_sources.clear()
         self._detector_state = {}
         self._measurement_set_active = False
         self._disabled_detectors = set()
@@ -285,8 +306,9 @@ class Audio(IAudio):
                               disabled_detectors=frozenset(self._disabled_detectors))
 
     def _save_shared_reference(self, arrays: Dict[str, np.ndarray],
-                               acquisition: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
-        """Save digital references and prepared detector state in the shared NPZ.
+                               acquisition: Optional[Dict[str, Any]] = None, linear_ir_samples=None,
+                               *, correction=None) -> Dict[str, str]:
+        """Save digital references, detector state and shared correction sources.
 
         Hash the samples, their names/shapes/dtypes and acquisition metadata. This means
         changed playback or inverse data cannot silently reuse an older file,
@@ -295,6 +317,8 @@ class Audio(IAudio):
         # A Unicode scalar is readable with allow_pickle=False. Never archive
         # Python objects or capture-specific alignment/processing results.
         metadata = dict(acquisition or {})
+        if getattr(self, "_locked_reference", None) and linear_ir_samples is not None:
+            metadata["layout"] = dict(metadata["layout"], linear_ir_samples=linear_ir_samples)
         metadata.update(schema="shared_reference_v2", sample_rate=self.hw['fs'])
         payload = dict(arrays)
         detector_arrays = archive_detector_state(self.detectors, self._detector_state)
@@ -315,9 +339,45 @@ class Audio(IAudio):
             digest.update(header)
             digest.update(values.tobytes())
         reference_id = digest.hexdigest()
-        relative = Path('references') / self._reference_session_id / f'{reference_id}.npz'
-        destination = self.debug_dir / relative
-        if not destination.exists():
+        locked = getattr(self, "_locked_reference", None)
+        if locked:
+            relative = Path("reference.npz")
+            destination = locked
+            if destination.exists() and not self._reference_names.get(reference_id):
+                with np.load(destination, allow_pickle=False) as archive:
+                    previous = json.loads(str(archive["metadata_json"].item()))
+                    for key in ("sample_rate", "sweep", "num_sweeps", "raw_capture_channels"):
+                        if previous.get(key) != metadata.get(key):
+                            raise ValueError(f"Locked measurement reference differs in {key}.")
+                    layout = metadata.get("layout", {})
+                    if any(previous.get("layout", {}).get(key) != value for key, value in layout.items()
+                           if key != "stream_latency_s"):
+                        raise ValueError("Capture timing differs from the locked measurement reference.")
+                    if any(key not in archive or not np.array_equal(value, archive[key])
+                           for key, value in arrays.items()):
+                        raise ValueError("Digital sweep differs from the locked measurement reference.")
+            self._reference_names[reference_id] = relative.name
+        else:
+            if self._reference_directory is None:
+                root = getattr(self, '_reference_root', self.debug_dir)
+                self._reference_directory = reserve_directory(root / 'references').name
+            filename = self._reference_names.setdefault(reference_id, f'{len(self._reference_names) + 1:03d}.npz')
+            relative = Path('references') / self._reference_directory / filename
+            destination = self.debug_dir / relative
+        write_archive = not destination.exists()
+        if correction is not None:
+            archived_source = (destination, correction.source_field)
+            if write_archive or archived_source not in self._archived_correction_sources:
+                if not write_archive:
+                    # Keep the original digital reference and earlier correction
+                    # sources when appending the response from a recapture batch.
+                    with np.load(destination, allow_pickle=False) as archive:
+                        if correction.source_field not in archive:
+                            payload = dict(archive)
+                            write_archive = True
+                if write_archive:
+                    payload[correction.source_field] = correction.source
+        if write_archive:
             destination.parent.mkdir(parents=True, exist_ok=True)
             temporary = destination.with_suffix(f'.{uuid.uuid4().hex}.tmp')
             try:
@@ -328,6 +388,8 @@ class Audio(IAudio):
                 temporary.replace(destination)
             finally:
                 temporary.unlink(missing_ok=True)
+        if correction is not None:
+            self._archived_correction_sources.add(archived_source)
         return {
             "reference_archive_schema": "shared_reference_v2",
             "reference_session_id": self._reference_session_id,
@@ -346,25 +408,15 @@ class Audio(IAudio):
 
         try:
             failed_root = self.rec_dir / 'failed'
-            failed_root.mkdir(parents=True, exist_ok=True)
-            archive_dir = None
-            for _ in range(10):
-                candidate = failed_root / f"{measurement_label}_{uuid.uuid4().hex}"
-                try:
-                    candidate.mkdir()
-                except FileExistsError:
-                    continue
-                archive_dir = candidate
-                break
-            if archive_dir is None:
-                raise FileExistsError("Could not allocate a unique failed-capture directory")
+            archive_dir = reserve_directory(failed_root, prefix=f'{measurement_label}_')
 
             capture_filename = f'attempt_{attempt:02d}_capture.wav'
             failure_filename = f'attempt_{attempt:02d}_failure.json'
             capture_path = archive_dir / capture_filename
             failure_path = archive_dir / failure_filename
             reference = self._save_shared_reference(
-                capture['digital_reference'], capture.get('acquisition_metadata'))
+                capture['digital_reference'], capture.get('acquisition_metadata'),
+                capture.get('capture_metadata', {}).get('linear_ir_samples'))
             raw_channels = capture['raw_recordings']
             self._save_wav_with_metadata(
                 capture_path, np.column_stack(raw_channels), capture_filename, subtype='FLOAT')
@@ -427,7 +479,8 @@ class Audio(IAudio):
                     'shared_reference_session_id': reference['reference_session_id'],
                     'shared_reference_id': reference['reference_id'],
                     'shared_reference_path_relative_to_failure_json':
-                        (Path('..') / '..' / 'debug' / reference['reference_file']).as_posix(),
+                        Path(os.path.relpath(getattr(self, '_locked_reference', None) or
+                                             self.debug_dir / reference['reference_file'], archive_dir)).as_posix(),
                 },
             }
             json_contents = json.dumps(document, indent=2, allow_nan=False)
@@ -519,7 +572,7 @@ class Audio(IAudio):
         return self._capture_component()._capture_buffers(prepared, recordings)
 
     def _process_capture(self, result: Dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
-        return self._ir_component()._process_capture(result)
+        return self._ir_component()._process_capture(result, filters=self._measurement_filters)
 
     def _sweep_metadata(self, result: Dict[str, Any]) -> Dict[str, Any]:
         return self._ir_component()._sweep_metadata(result)
@@ -596,6 +649,8 @@ class Audio(IAudio):
                 raise
 
             # Deconvolution and metric calculation
+            filters = self._measurement_filters
+            previous_correction = filters.correction if filters is not None else None
             ir_full, ir_linear = self._process_capture(result)
 
             # 4. DSP Verification
@@ -607,6 +662,8 @@ class Audio(IAudio):
             issue = find_issue(
                 self.detectors, "metrics", self._detector_context(result, metrics, ir_full, ir_linear))
             if issue is not None:
+                if filters is not None and filters.correction is not previous_correction:
+                    filters.correction = None
                 last_rejection_reason = issue.reason
                 self._notify_rejection(issue.reason, attempt + 1, max_retries, base_label, issue.detector)
                 logger.warning(
@@ -645,9 +702,14 @@ class Audio(IAudio):
             # Save raw input and shared references when debug capture is enabled.
             if save and self.cap.get('debug_saves', True):
                 logger.info("Saving raw capture and shared reference...")
+                correction = None
+                if filters is not None and self.cap.get('loopback_correction', True):
+                    correction = filters.correction
                 result['capture_metadata'].update(
                     self._save_shared_reference(result['digital_reference'],
-                                                result['acquisition_metadata'])
+                                                result['acquisition_metadata'],
+                                                result['capture_metadata'].get('linear_ir_samples'),
+                                                correction=correction)
                 )
                 self.debug_dir.mkdir(parents=True, exist_ok=True)
                 filename = f"{base_label}_capture.wav"
@@ -655,14 +717,15 @@ class Audio(IAudio):
                     self.debug_dir / filename, np.column_stack(result['raw_recordings']),
                     filename, subtype='FLOAT',
                 )
-                sidecar = self.debug_dir / f"{base_label}_capture.json"
-                temporary = sidecar.with_suffix(f'.{uuid.uuid4().hex}.tmp')
-                try:
-                    temporary.write_text(json.dumps(result['capture_metadata'], indent=2,
-                                                    allow_nan=False), encoding='utf-8')
-                    temporary.replace(sidecar)
-                finally:
-                    temporary.unlink(missing_ok=True)
+                if not getattr(self, "_locked_reference", None):
+                    sidecar = self.debug_dir / f"{base_label}_capture.json"
+                    temporary = sidecar.with_suffix(f'.{uuid.uuid4().hex}.tmp')
+                    try:
+                        temporary.write_text(json.dumps(result['capture_metadata'], indent=2,
+                                                        allow_nan=False), encoding='utf-8')
+                        temporary.replace(sidecar)
+                    finally:
+                        temporary.unlink(missing_ok=True)
 
 
             if save:
@@ -672,7 +735,11 @@ class Audio(IAudio):
                 self._save_wav_with_metadata(dist_path, ir_full, dist_path.name, subtype='FLOAT')
                 logger.info(f"Saved Distortion IR: {dist_path.name}")
 
-                self.debug_handler.save_metrics(metrics, base_label, self.rec_dir)
+                saved_metrics = metrics
+                loopback_metadata = result['capture_metadata'].get('loopback_correction', {})
+                if 'source_field' in loopback_metadata:
+                    saved_metrics = dict(metrics, loopback_correction=loopback_metadata)
+                self.debug_handler.save_metrics(saved_metrics, base_label, self.rec_dir)
 
             return {
                 "fs": self.hw["fs"],
@@ -721,6 +788,17 @@ class Audio(IAudio):
 
         Uses the same retry loop and detector stages as capture_ir.
         """
+        sweep_cache = self.capture_engine.sweep_cache
+        filters = self._measurement_filters
+        self.capture_engine.sweep_cache = None
+        self._measurement_filters = None
+        try:
+            return self._preview_ir()
+        finally:
+            self.capture_engine.sweep_cache = sweep_cache
+            self._measurement_filters = filters
+
+    def _preview_ir(self) -> dict[str, Any]:
         max_retries = self.cap.get('max_capture_retries', 3)
 
         for attempt in range(max_retries):

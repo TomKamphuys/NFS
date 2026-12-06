@@ -404,6 +404,21 @@ class BackendManager:
         folder = Path(folder).resolve()
         if folder != (self.nfs._project_dir/'measurement_set').resolve():
             raise ValueError('Review dataset is not the active scanner project')
+        from nfs.dataset import capture_settings, locked_project, project_capture_settings
+        locked = locked_project(folder.parent)
+        if locked and capture_settings(self.config_file) != project_capture_settings(locked[1]):
+            raise ValueError("Re-capture requires the settings saved when this measurement started.")
+        if locked:
+            from .project import get_system_calibration, PROJECT_CALIBRATION_KEYS
+            calibration = {key: value for key, value in locked[1].get("stage5_vars", {}).items()
+                           if key in PROJECT_CALIBRATION_KEYS}
+            if calibration != get_system_calibration(self.config_file):
+                raise ValueError("Re-capture requires the calibration saved in the project.")
+            if not (folder / "debug" / "reference.npz").is_file():
+                raise ValueError("Restore the dataset reference.npz before re-capturing.")
+            self.reload_nfs()
+            if self.nfs is None:
+                raise RuntimeError(self.load_warning or "Cannot load the locked capture configuration")
         import configparser
         from nfs.datatypes import CylindricalPosition
         from nfs.measurement_points import SelectedMeasurementPoints

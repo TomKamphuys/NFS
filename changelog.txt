@@ -1,4 +1,67 @@
 --------
+05/12/26
+--------
+Unreleased
+
+- Advanced sweep settings let you choose 10 Hz (the default for new sweeps)
+or 1 Hz for subwoofers. Both use the selected sweep duration. Older projects
+without a saved start frequency use 1 Hz for recaptures.
+
+- Audio calibration supports V RMS and mV RMS for measured interface output.
+Amplifier gain can be entered in dB, as a linear multiplier, or as measured
+amplifier output voltage. The interface readout switches units while the
+amplifier readout uses volts. Switching units preserves calibration (issue #70).
+
+- New measurement sets and their recaptures share one debug/reference.npz and
+write capture metrics to debug/metrics.jsonl. Individual capture JSON sidecars
+are omitted. Review history groups captures by coordinate and uses three-digit
+attempt numbers in archived filenames. Approval publishes the selected capture
+under the original measurement filename. Existing measurement sets remain
+readable (issue #71).
+
+- Measurement sets reuse the sweep inverse and build the interface correction
+filter from the first accepted point. Later points reuse that filter and still
+run their own alignment and capture checks. The aligned loopback is saved in
+the reference NPZ for reprocessing. Test sweeps and single measurements build
+fresh filters. A later recapture batch can store its own source in the same NPZ.
+
+- Starting a measurement set locks its NFS settings and calibration in the
+project JSON. Recaptures use the saved sweep settings and calibration. The
+project records the audio setup used at capture for inspection. Device and
+channel selection, golden loopback, Max Attempts, and the stop-on-failure
+preference are system settings. Saving edits to a locked project offers to
+create a new project. Starting another set offers to overwrite the dataset,
+create a new project, or cancel.
+
+- Added a read-only Project Metadata pane for inspecting saved DUT geometry,
+grid settings, sweep settings, calibration, and the audio setup recorded
+when capture started. The pane explains whether the project is locked.
+
+
+Layout tweaks
+
+- The app opens at 1680 px wide with a centered divider. Project Metadata is
+always available at the top of the left menu and opens in the left pane. Only
+locked projects show padlocks, beside Save and the Metadata heading. Device
+names and IDs share a row, and each waypoint's coordinates appear together.
+
+- Machine Control uses narrower direction columns, 3 px jog gaps, and aligned
+controls across all axes. WCS and MOVE have matching padding and straight
+dividers. The Machine Control scroll area has no outer border.
+
+- Grid Generator uses expanding DUT Volume and DUT Geometry columns with
+compact waypoint fields and wrapped notes. The required waypoints are marked,
+with the note beside Additional Points. Total Points and Azimuth Density Ratio
+share a compact row, and grid waypoint overrides sit under Advanced grid
+settings. The 3D controls wrap at narrower widths, the scrub bar resizes, and
+Rate and Rotation Angle are in More. Bounds remains on the toolbar.
+
+- Audio Setup uses narrower device panels, a centered calibration readout that
+fits its text, compact Pre and Post Silence fields, and a grouped set of capture
+error controls. The Grid Generator and Live Capture scrollbars align with the
+header's right edge.
+
+--------
 28/11/26
 --------
 v0.5.0

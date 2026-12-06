@@ -30,6 +30,7 @@ from .qt_compat import (
     QStackedWidget,
     Qt,
     QTimer,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -66,9 +67,9 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.backend = backend
         self.config_file = config_file
-        self.menu_auto_hide = _config_bool(config_file, "app", "auto_hide_left_menu", False)
+        self.menu_auto_hide = _config_bool(config_file, "app", "auto_hide_left_menu", True)
         self.setWindowTitle("HALS Control")
-        self.resize(1800, 1040)
+        self.resize(1680, 1040)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -99,7 +100,8 @@ class MainWindow(QMainWindow):
 
         self.project_path = QLineEdit(self._project_path_display())
         self.project_path.setReadOnly(True)
-        self.project_path.setFixedWidth(440)
+        self.project_path.setMinimumWidth(160)
+        self.project_path.setMaximumWidth(440)
         self.project_path.setFixedHeight(34)
         
         browse = QPushButton("NEW/LOAD SESSION")
@@ -108,7 +110,8 @@ class MainWindow(QMainWindow):
         browse.clicked.connect(self.browse_project)
 
         self.project_name = QLineEdit(project.get_project_name())
-        self.project_name.setFixedWidth(320)
+        self.project_name.setMinimumWidth(120)
+        self.project_name.setMaximumWidth(320)
         self.project_name.setFixedHeight(34)
         self.project_name.textChanged.connect(self._sync_project_name_from_field)
 
@@ -121,12 +124,12 @@ class MainWindow(QMainWindow):
         header_layout.addSpacing(10)
         header_layout.addWidget(title)
         header_layout.addWidget(version_label)
-        header_layout.addSpacing(52)
+        header_layout.addSpacing(14)
         
         lbl_folder = QLabel("Session Folder")
         lbl_folder.setStyleSheet("font-weight: bold; color: #ffffff; border: none;")
         header_layout.addWidget(lbl_folder)
-        header_layout.addWidget(self.project_path)
+        header_layout.addWidget(self.project_path, 2)
         header_layout.addWidget(browse)
         
         header_layout.addSpacing(10)
@@ -134,8 +137,11 @@ class MainWindow(QMainWindow):
         lbl_save = QLabel("Save Name")
         lbl_save.setStyleSheet("font-weight: bold; color: #ffffff; border: none;")
         header_layout.addWidget(lbl_save)
-        header_layout.addWidget(self.project_name)
+        header_layout.addWidget(self.project_name, 1)
         header_layout.addWidget(save)
+        self.project_lock_indicator = QLabel()
+        self.project_lock_indicator.setFixedSize(24, 24)
+        header_layout.addWidget(self.project_lock_indicator)
         header_layout.addStretch(1)
         
         root_layout.addWidget(header)
@@ -157,7 +163,6 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(content_area, 1)
 
         left_region = QWidget()
-        left_region.setMinimumWidth(420)
         left_region.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         left_layout = QHBoxLayout(left_region)
         left_layout.setContentsMargins(0, 0, 0, 0)
@@ -190,6 +195,23 @@ class MainWindow(QMainWindow):
         self.review_pane.recapture_started.connect(self._show_recapture)
         self.review_pane.recapture_finished.connect(self.show_review)
         self.workspace.addWidget(self.review_pane)
+        self.metadata_pane = QTextEdit()
+        self.metadata_pane.setReadOnly(True)
+        self.metadata_pane.document().setDocumentMargin(14)
+        self.metadata_panel = QWidget()
+        metadata_layout = QVBoxLayout(self.metadata_panel)
+        title_row = QHBoxLayout()
+        title = QLabel("Project Metadata")
+        title.setStyleSheet("font-size: 18px; font-weight: 700;")
+        title_row.addWidget(title)
+        self.metadata_lock_indicator = QLabel()
+        self.metadata_lock_indicator.setFixedSize(24, 24)
+        title_row.addWidget(self.metadata_lock_indicator)
+        title_row.addStretch(1)
+        metadata_layout.addLayout(title_row)
+        metadata_layout.addWidget(self.metadata_pane, 1)
+        self.left_stack.addWidget(self.metadata_panel)
+        self._refresh_metadata()
         self.control_pane.measurement_saved.connect(self.review_pane.mark_stale)
         splitter.addWidget(left_region)
         splitter.addWidget(self.right_stack)
@@ -202,8 +224,8 @@ class MainWindow(QMainWindow):
         self._apply_menu_auto_hide(initial=True)
 
     def set_default_splitter_sizes(self) -> None:
-        available = max(1, self.splitter.width())
-        left_width = min(620, max(1, available - 1))
+        available = max(0, self.splitter.width() - self.splitter.handleWidth())
+        left_width = available // 2
         self.splitter.setSizes([left_width, available - left_width])
 
     def toggle_menu(self) -> None:
@@ -224,9 +246,11 @@ class MainWindow(QMainWindow):
         self.machine_button = self._menu_button("Machine Control", self.show_machine)
         self.live_button = self._menu_button("Live Capture", self.show_live_capture)
         self.review_button = self._menu_button("Measurement Review", self.show_review)
+        self.metadata_button = self._menu_button("Project Metadata", self.show_metadata)
         self.settings_button = self._menu_button("Settings", self.show_settings)
         self.shutdown_button = self._menu_button("Shutdown Program", self.close, danger=True)
         buttons = [
+            self.metadata_button,
             self.audio_button,
             self.grid_button,
             self.machine_button,
@@ -270,7 +294,7 @@ class MainWindow(QMainWindow):
                 _config_bool(self.config_file, "app", "show_motion_preview", True))
 
     def _apply_menu_auto_hide(self, initial: bool = False) -> None:
-        self.menu_auto_hide = _config_bool(self.config_file, "app", "auto_hide_left_menu", False)
+        self.menu_auto_hide = _config_bool(self.config_file, "app", "auto_hide_left_menu", True)
         if self.menu_auto_hide:
             self.menu.setVisible(False)
         elif not initial:
@@ -283,6 +307,7 @@ class MainWindow(QMainWindow):
             self.machine_button,
             self.live_button,
             self.review_button,
+            self.metadata_button,
             self.settings_button,
         ):
             if button in active_buttons:
@@ -309,13 +334,21 @@ class MainWindow(QMainWindow):
         self.show_live_capture()
         self._mark_active(self.audio_button, self.live_button)
 
+    def _active_left_button(self):
+        current = self.left_stack.currentWidget()
+        if current is self.audio_pane:
+            return self.audio_button
+        if current is getattr(self, "metadata_panel", None):
+            return self.metadata_button
+        return self.machine_button
+
     def show_live_capture(self) -> None:
         if hasattr(self, "workspace"):
             self.workspace.setCurrentWidget(self.splitter)
         self.right_stack.setCurrentWidget(self.live_capture)
         self.live_capture.set_active(True)
         self._mark_active(
-            self.audio_button if self.left_stack.currentWidget() is self.audio_pane else self.machine_button,
+            self._active_left_button(),
             self.live_button,
         )
 
@@ -324,8 +357,33 @@ class MainWindow(QMainWindow):
             self.workspace.setCurrentWidget(self.splitter)
         self.right_stack.setCurrentWidget(self.grid_pane)
         self.live_capture.set_active(False)
-        self.left_stack.setCurrentWidget(self.control_pane)
-        self._mark_active(self.machine_button, self.grid_button)
+        if self.left_stack.currentWidget() is not self.metadata_panel:
+            self.left_stack.setCurrentWidget(self.control_pane)
+        self._mark_active(self._active_left_button(), self.grid_button)
+
+    def _refresh_metadata(self):
+        if not hasattr(self, "metadata_pane"):
+            return
+        from .project_metadata import lock_icon, metadata_html
+        document = project.read_saved_project(project.get_project_dir())
+        locked = bool(document and document.get("capture_locked") is True)
+        icon = lock_icon() if locked else None
+        status = "Locked project" if locked else "Unlocked project" if document else "Unsaved project"
+        for indicator in (self.project_lock_indicator, self.metadata_lock_indicator):
+            indicator.setVisible(locked)
+            if icon is not None:
+                indicator.setPixmap(icon.pixmap(24, 24))
+            indicator.setToolTip(status)
+            indicator.setAccessibleName(status)
+        self.metadata_pane.setHtml(metadata_html(document))
+
+    def show_metadata(self):
+        self._refresh_metadata()
+        self.workspace.setCurrentWidget(self.splitter)
+        self.left_stack.setCurrentWidget(self.metadata_panel)
+        live = self.right_stack.currentWidget() is self.live_capture
+        self.live_capture.set_active(live)
+        self._mark_active(self.metadata_button, self.live_button if live else self.grid_button)
 
     def show_review(self) -> None:
         self.review_pane.refresh_context()
@@ -383,13 +441,8 @@ class MainWindow(QMainWindow):
         if self.workspace.currentWidget() is self.review_pane:
             self._mark_active(self.review_button)
             return
-        if self.left_stack.currentWidget() is self.control_pane:
-            if self.right_stack.currentWidget() is self.live_capture:
-                self._mark_active(self.machine_button, self.live_button)
-            else:
-                self._mark_active(self.machine_button, self.grid_button)
-        else:
-            self._mark_active(self.audio_button, self.live_button)
+        self._mark_active(self._active_left_button(),
+                          self.live_button if self.right_stack.currentWidget() is self.live_capture else self.grid_button)
 
     def on_settings_applied(self, changed_sections: set[str]) -> None:
         from .settings_dialog import SCANNER_RELATED_SECTIONS
@@ -411,11 +464,18 @@ class MainWindow(QMainWindow):
         self.live_capture.refresh_all()
 
     def _connect_control_pane_signals(self) -> None:
+        self.control_pane.project_folder_changed.connect(self.project_path.setText)
+        self.control_pane.project_folder_changed.connect(lambda _: self._refresh_metadata())
         self.control_pane.measurement_saved.connect(self.live_capture.refresh_all)
         if hasattr(self, 'review_pane'):
             self.control_pane.measurement_saved.connect(self.review_pane.mark_stale)
         self.control_pane.progress_event.connect(self.live_capture.on_progress_event)
         self.control_pane.progress_event.connect(self._review_completed_set)
+        self.control_pane.progress_event.connect(self._refresh_metadata_on_capture)
+
+    def _refresh_metadata_on_capture(self, event):
+        if event.get("status") in ("started", "finished"):
+            self._refresh_metadata()
 
     def _review_completed_set(self, event):
         if (event.get('recapture') or event.get('status') != 'finished' or event.get('stopped_early')
@@ -543,6 +603,7 @@ class MainWindow(QMainWindow):
             pass
         self.backend.set_project_dir(path)
         self.backend.reload_nfs()
+        self._refresh_metadata()
         self.project_path.setText(str(project.get_project_dir()))
         self.project_name.blockSignals(True)
         self.project_name.setText(project.get_project_name())
@@ -563,6 +624,21 @@ class MainWindow(QMainWindow):
         try:
             resolved_path = path.resolve()
             switched_project = resolved_path != project.get_project_dir().resolve()
+            from nfs.dataset import locked_project
+            if not switched_project and locked_project(resolved_path):
+                choice = QMessageBox.question(self, "Locked measurement project",
+                    "This project contains a measurement dataset. Create a new project using these settings?")
+                if choice != QMessageBox.StandardButton.Yes:
+                    return
+                destination = QFileDialog.getExistingDirectory(self, "Choose an empty project folder")
+                if not destination:
+                    return
+                path = Path(destination)
+                if any(path.iterdir()):
+                    raise ValueError("Choose an empty folder for the new project.")
+                project.save_project_to(path, self.project_name.text(), self.config_file)
+                resolved_path = path.resolve()
+                switched_project = True
             if switched_project:
                 project.set_project_dir(resolved_path, self.config_file)
             project.set_project_name(self.project_name.text())
@@ -575,6 +651,7 @@ class MainWindow(QMainWindow):
         self.backend.set_project_dir(path)
         if switched_project:
             self.backend.reload_nfs()
+        self._refresh_metadata()
         self.project_path.setText(str(project.get_project_dir()))
         self.project_name.setText(project.get_project_name())
         self.control_pane.refresh_grid_readout()

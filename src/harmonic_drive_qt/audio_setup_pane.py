@@ -18,6 +18,7 @@ from .config_support import (
     _strip_inline_comment,
     save_config_values,
 )
+from nfs.dataset import capture_error_section
 from nfs.audio_process import get_audio_meter_state
 from nfs.capture_detection import DEFAULT_DETECTORS
 
@@ -152,12 +153,24 @@ def _format_dbfs(value: float | None) -> str:
     return f"{value:.1f} dBFS"
 
 
-def _format_vrms(value: float | None) -> str:
+class CalibrationSpinBox(QDoubleSpinBox):
+    """Keep entered precision without padding the displayed value with zeros."""
+
+    def textFromValue(self, value: float) -> str:
+        text = super().textFromValue(value)
+        decimal_point = self.locale().decimalPoint()
+        if decimal_point in text:
+            zeros = self.locale().zeroDigit()
+            return text.rstrip(zeros).removesuffix(decimal_point)
+        return text
+
+
+def _format_vrms(value: float | None, millivolts: bool | None = None) -> str:
     if value is None:
         return ""
-    if value < 1.0:
+    if millivolts is True or (millivolts is None and value < 1.0):
         return f"{value * 1000.0:.0f} mVrms"
-    return f"{value:.2f} Vrms"
+    return f"{value:.4g} Vrms" if millivolts is False else f"{value:.2f} Vrms"
 
 
 def _optional_stage5_float(stage5_vars: dict[str, Any], key: str) -> float | None:
@@ -308,8 +321,14 @@ class AudioSetupPane(QWidget):
         self.level.setStyleSheet(_output_level_spin_style())
         self.level.setFixedHeight(32)
         self.level.setFixedWidth(136)
-        self.sweep_level_voltage = QLabel("")
-        self.sweep_level_voltage.setStyleSheet("color: #475569; font-weight: 700;")
+        self._readout_millivolts = None
+        self.sweep_level_voltage = QPushButton("")
+        self.sweep_level_voltage.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.sweep_level_voltage.setToolTip("Switch between V RMS and mV RMS")
+        self.sweep_level_voltage.clicked.connect(self._toggle_readout_units)
+        self.sweep_level_voltage.setStyleSheet(
+            "QPushButton { color: #475569; font-weight: 700; border: 1px solid #cbd5e1; "
+            "border-radius: 5px; padding: 4px 10px; } QPushButton:hover { background: #f1f5f9; }")
         self.sweep_level_voltage.setVisible(False)
         self.fs = QComboBox()
         self.fs.setProperty("fitToContents", True)
@@ -317,7 +336,7 @@ class AudioSetupPane(QWidget):
         top_settings_row.addWidget(self._output_level_field())
         top_settings_row.addWidget(self._labeled_with_unit("FS", self.fs, "Hz"))
         top_settings_row.addStretch(1)
-        layout.addWidget(self.sweep_level_voltage)
+        layout.addWidget(self.sweep_level_voltage, alignment=Qt.AlignmentFlag.AlignHCenter)
         layout.addLayout(device_row)
 
         advanced_audio = QGroupBox("Advanced audio settings")
@@ -335,9 +354,30 @@ class AudioSetupPane(QWidget):
         layout.addWidget(self._build_spl_group())
         self.update_sweep_voltage_label()
         layout.addWidget(self._build_sweep_group(parser))
-        reference_group = self.detector_groups["Experimental reference detector"]
-        adv_grid.addWidget(reference_group, 1, 0)
-        self._collapse_group_children(advanced_audio, [self.wasapi, reference_group])
+        detector = self.detector_controls["retry_check_loopback_reference"]
+        detector.setText("Golden Loopback Reference")
+        attempts = self._labeled("Max Attempts", self.max_retries)
+        note = QLabel("At the start of each measurement set, three single sweeps are checked for "
+                      "agreement and combined into a fixed median reference.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #64748b;")
+        error_controls = QFrame()
+        error_controls.setObjectName("CaptureErrorControls")
+        error_controls.setStyleSheet(
+            "QFrame#CaptureErrorControls { border: 1px solid #cbd5e1; border-radius: 5px; }"
+        )
+        error_layout = QVBoxLayout(error_controls)
+        error_layout.setContentsMargins(10, 8, 10, 8)
+        detector_row = QHBoxLayout()
+        detector_row.setSpacing(14)
+        detector_row.addWidget(detector)
+        detector_row.addWidget(attempts)
+        detector_row.addStretch(1)
+        error_layout.addLayout(detector_row)
+        error_layout.addWidget(self.stop_on_capture_failure)
+        error_layout.addWidget(note)
+        adv_grid.addWidget(error_controls, 1, 0)
+        self._collapse_group_children(advanced_audio, [self.wasapi, error_controls])
         layout.addStretch(1)
 
         self._connect_auto_apply_controls()
@@ -369,7 +409,7 @@ class AudioSetupPane(QWidget):
             l.setSpacing(8)
             lbl = QLabel(label_text)
             lbl.setStyleSheet("color: #64748b; font-size: 10px; border: none;")
-            lbl.setMinimumWidth(126)
+            lbl.setFixedWidth(92)
             lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             widget.setProperty("toneFill", fill)
             widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -378,9 +418,12 @@ class AudioSetupPane(QWidget):
             l.addWidget(widget, 1)
             layout.addWidget(w)
             
-        add_field(f"{title} device", device)
-        add_field("Speaker output channel" if output else "Mic input channel", first)
-        add_field("Loopback output channel" if output else "Loopback input channel", second)
+        device.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        device.setMinimumContentsLength(14)
+        device.currentTextChanged.connect(device.setToolTip)
+        add_field("Device", device)
+        add_field("Speaker channel" if output else "Mic channel", first)
+        add_field("Loopback channel", second)
         
         return group
 
@@ -551,18 +594,25 @@ class AudioSetupPane(QWidget):
         output_title = QLabel("1) Output Voltage Calibration")
         output_title.setStyleSheet("font-weight: 800; color: #0f172a;")
         output_row = QHBoxLayout()
-        self.voltage_output_vrms = self._spin(_optional_stage5_float(output_cal, "output_vrms") or 0.0, 0.0, 1000.0, "", 4)
+        self._input_millivolts = True
+        self._gain_mode = 0
+        self._output_volts = _optional_stage5_float(output_cal, "output_vrms") or 0.0
+        self.voltage_output_vrms = self._spin(self._output_volts * 1000, 0, 1e6, "", 4, compact=True)
+        self.voltage_output_vrms.setSingleStep(1)
         self.voltage_output_vrms.setFixedWidth(110)
         amp_gain = _optional_stage5_float(output_cal, "amplifier_gain_db")
-        self.voltage_amp_gain = self._spin(0.0 if amp_gain is None else amp_gain, -120.0, 120.0, "", 1)
+        self.voltage_amp_gain = self._spin(0.0 if amp_gain is None else amp_gain, -120.0, 120.0, "", 2, compact=True)
         self.voltage_amp_gain.setFixedWidth(90)
         self.voltage_amp_gain.setSpecialValueText("")
+        self._gain_db = amp_gain
+        self.voltage_output_vrms.valueChanged.connect(self._output_edited)
+        self.voltage_amp_gain.valueChanged.connect(self._gain_edited)
         save_output = QPushButton("Save Output Cal")
         primary_button(save_output)
         save_output.setFixedSize(128, 36)
         save_output.clicked.connect(self.save_output_voltage_calibration)
-        output_vrms_field = self._labeled_with_unit("Measured output", self.voltage_output_vrms, "Vrms")
-        amp_gain_field = self._labeled_with_unit("Amplifier gain", self.voltage_amp_gain, "dB")
+        output_vrms_field = self._labeled_with_unit("Measured output", self.voltage_output_vrms, "mVrms", self._toggle_input_units)
+        amp_gain_field = self._labeled_with_unit("Amplifier gain", self.voltage_amp_gain, "dB", self._cycle_gain_mode)
         output_row.addWidget(output_vrms_field)
         output_row.addWidget(amp_gain_field)
         output_row.addWidget(save_output)
@@ -658,18 +708,17 @@ class AudioSetupPane(QWidget):
         advanced.setCheckable(True)
         advanced.setChecked(False)
         adv = QGridLayout(advanced)
-        self.naming = QComboBox()
-        self.naming.addItems(["tom", "dimitri"])
-        self.naming.setCurrentText(_value(parser, "sweep", "naming_convention", "dimitri"))
         self.align = QCheckBox("Align to first marker")
         self.align.setChecked(_parse_bool(_value(parser, "sweep", "align_to_first_marker", "False")))
         self.align.setStyleSheet(toggle_style())
-        self.pre_sil = self._spin(_float_value(parser, "sweep", "pre_sil_ms", 500.0), 0, 60000, " ms", 1)
-        self.post_sil = self._spin(_float_value(parser, "sweep", "post_sil_ms", 500.0), 0, 60000, " ms", 1)
+        self.pre_sil = self._spin(_float_value(parser, "sweep", "pre_sil_ms", 250.0), 0, 60000, " ms", 1)
+        self.post_sil = self._spin(_float_value(parser, "sweep", "post_sil_ms", 250.0), 0, 60000, " ms", 1)
         self.taper = self._spin(_float_value(parser, "sweep", "mic_tail_taper_ms", 20.0), 0, 60000, " ms", 1)
-        self.h2 = QLineEdit(_normalize_decimal_text(_value(parser, "sweep", "h2_test_db", "None")))
-        self.h3 = QLineEdit(_normalize_decimal_text(_value(parser, "sweep", "h3_test_db", "None")))
-        self.max_retries = self._spin(_int_value(parser, "sweep", "max_capture_retries", 3), 1, 10, "", 0)
+        def system_section(key):
+            return capture_error_section(parser, "audio", key)
+
+        self.max_retries = self._spin(_int_value(parser, system_section("max_capture_retries"), "max_capture_retries", 3),
+                                      1, 10, "", 0)
         self.max_retries.setFixedWidth(86)
         self.max_retries.setToolTip(
             "Maximum capture attempts per measurement point when a detector rejects a capture. "
@@ -677,7 +726,7 @@ class AudioSetupPane(QWidget):
         )
         self.stop_on_capture_failure = QCheckBox('Stop scan when capture attempts are exhausted')
         self.stop_on_capture_failure.setChecked(
-            _parse_bool(_value(parser, 'sweep', 'stop_on_capture_failure', 'False')))
+            _parse_bool(_value(parser, system_section('stop_on_capture_failure'), 'stop_on_capture_failure', 'False')))
         self.stop_on_capture_failure.setStyleSheet(toggle_style())
         self.stop_on_capture_failure.setToolTip(
             'On: stop the scan after a point fails all attempts. '
@@ -685,13 +734,10 @@ class AudioSetupPane(QWidget):
         self.detector_controls = {}
         for detector in DEFAULT_DETECTORS:
             control = QCheckBox(detector.label)
-            control.setChecked(_parse_bool(_value(parser, "sweep", detector.enabled_key, str(detector.default_enabled))))
+            control.setChecked(_parse_bool(_value(parser, system_section(detector.enabled_key), detector.enabled_key, str(detector.default_enabled))))
             control.setStyleSheet(toggle_style())
             control.setToolTip(detector.description)
             self.detector_controls[detector.enabled_key] = control
-        self._normalize_decimal_editor(self.h2)
-        self._normalize_decimal_editor(self.h3)
-        self.naming.setToolTip("Choose the filename format for exported measurements.")
         self.align.setToolTip(
             "On: align to the first marker and locate later repeats by sample count. "
             "Off: detect each repeat's marker within +/-5 ms of its expected position. "
@@ -708,49 +754,33 @@ class AudioSetupPane(QWidget):
             "Increase Post Silence if a high-latency driver truncates the sweep or "
             "leaves too little decay/noise-analysis time."
         )
-        fields = [
-            ("Naming", self.naming), ("", self.align),
-            ("Driver settle time", self.pre_sil), ("Post Silence", self.post_sil),
-            ("H2 test dB", self.h2), ("H3 test dB", self.h3),
-            ("Max attempts", self.max_retries),
-            ('', self.stop_on_capture_failure),
-        ]
-        advanced_children = []
-        for index, (label, widget) in enumerate(fields):
-            row = index // 3
-            col = (index % 3) * 2
-            if label:
-                label_widget = QLabel(label)
-                label_widget.setToolTip(widget.toolTip())
-                adv.addWidget(label_widget, row, col)
-                adv.addWidget(widget, row, col + 1)
-                advanced_children.extend([label_widget, widget])
-            else:
-                adv.addWidget(widget, row, col, 1, 2)
-                advanced_children.append(widget)
-        self.detector_groups = {}
-        for group_name in dict.fromkeys(detector.group for detector in DEFAULT_DETECTORS):
-            frame = QGroupBox(group_name)
-            frame.setObjectName("CaptureDetectorGroup")
-            frame.setStyleSheet("QGroupBox#CaptureDetectorGroup { border: 1px solid #bfc8d4; "
-                               "border-radius: 5px; margin-top: 10px; padding-top: 12px; } "
-                               "QGroupBox#CaptureDetectorGroup::title { subcontrol-origin: margin; "
-                               "left: 8px; padding: 0 4px; }")
-            frame_layout = QVBoxLayout(frame)
-            checks = QGridLayout()
-            members = [detector for detector in DEFAULT_DETECTORS if detector.group == group_name]
-            for index, detector in enumerate(members):
-                checks.addWidget(self.detector_controls[detector.enabled_key], index // 3, index % 3)
-            frame_layout.addLayout(checks)
-            description = QLabel("At the start of each measurement set, capture three single-sweep "
-                                 "sequences, verify agreement, and combine "
-                                 "them into a fixed median reference. Standalone and preview captures "
-                                 "do not use this detector.")
-            description.setWordWrap(True)
-            frame_layout.addWidget(description)
-            adv.addWidget(frame, (len(fields) + 2) // 3, 0, 1, 6)
-            advanced_children.append(frame)
-            self.detector_groups[group_name] = frame
+        silence_fields = QWidget()
+        silence_row = QHBoxLayout(silence_fields)
+        silence_row.setContentsMargins(0, 0, 0, 0)
+        silence_row.setSpacing(6)
+        for title, field in (("Pre Silence", self.pre_sil), ("Post Silence", self.post_sil)):
+            label = QLabel(title)
+            label.setToolTip(field.toolTip())
+            field.setFixedWidth(112)
+            silence_row.addWidget(label)
+            silence_row.addWidget(field)
+            if field is self.pre_sil:
+                silence_row.addSpacing(14)
+        silence_row.addStretch(1)
+        adv.addWidget(silence_fields, 0, 0)
+        self.sweep_start = QComboBox()
+        self.sweep_start.addItem("1 Hz (subwoofers)", 1)
+        self.sweep_start.addItem("10 Hz (normal)", 10)
+        self.sweep_start.setCurrentIndex(self.sweep_start.findData(_int_value(parser, "sweep", "sweep_start_hz", 10)))
+        start_field = QWidget()
+        start_row = QHBoxLayout(start_field)
+        start_row.setContentsMargins(0, 0, 0, 0)
+        start_row.addWidget(QLabel("Start frequency"))
+        start_row.addWidget(self.sweep_start)
+        start_row.addStretch()
+        adv.addWidget(start_field, 1, 0)
+        adv.addWidget(self.align, 2, 0)
+        advanced_children = [silence_fields, start_field, self.align]
         layout.addWidget(advanced)
         action_row = QHBoxLayout()
         action_row.setContentsMargins(0, 2, 0, 0)
@@ -775,8 +805,8 @@ class AudioSetupPane(QWidget):
         group.toggled.connect(apply_collapsed)
         apply_collapsed(group.isChecked())
 
-    def _spin(self, value: float, minimum: float, maximum: float, suffix: str, decimals: int) -> QDoubleSpinBox:
-        spin = QDoubleSpinBox()
+    def _spin(self, value: float, minimum: float, maximum: float, suffix: str, decimals: int, *, compact=False) -> QDoubleSpinBox:
+        spin = CalibrationSpinBox() if compact else QDoubleSpinBox()
         spin.setRange(minimum, maximum)
         spin.setDecimals(decimals)
         spin.setValue(value)
@@ -806,7 +836,7 @@ class AudioSetupPane(QWidget):
         layout.addWidget(widget)
         return wrapper
 
-    def _labeled_with_unit(self, label: str, widget: QWidget, unit: str) -> QWidget:
+    def _labeled_with_unit(self, label: str, widget: QWidget, unit: str, on_click=None) -> QWidget:
         wrapper = QWidget()
         layout = QVBoxLayout(wrapper)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -818,7 +848,13 @@ class AudioSetupPane(QWidget):
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(5)
-        unit_label = QLabel(unit)
+        if on_click is None:
+            unit_label = QLabel(unit)
+        else:
+            unit_label = QPushButton(unit)
+            unit_label.setFlat(True)
+            unit_label.setToolTip("Click to change units")
+            unit_label.clicked.connect(on_click)
         unit_label.setStyleSheet("color: #64748b; font-weight: 700; border: none; padding-bottom: 2px;")
         setattr(widget, "_unit_label", unit_label)
         row.addWidget(widget)
@@ -878,8 +914,8 @@ class AudioSetupPane(QWidget):
     def _connect_auto_apply_controls(self) -> None:
         immediate_controls = [
             self.in_mic_channel, self.in_loop_channel, self.out_speaker_channel, self.out_ref_channel,
-            self.fs, self.wasapi, self.hpf_enable, self.hpf_corr, self.naming,
-            self.align, self.loopback_correction,
+            self.fs, self.wasapi, self.hpf_enable, self.hpf_corr,
+            self.align, self.sweep_start, self.loopback_correction,
             *self.detector_controls.values(),
             self.stop_on_capture_failure,
         ]
@@ -895,8 +931,7 @@ class AudioSetupPane(QWidget):
                 control.stateChanged.connect(self.apply_audio_setup_now)
         for control in commit_controls:
             control.editingFinished.connect(self.apply_audio_setup_now)
-        for control in (self.hpf, self.h2, self.h3):
-            control.editingFinished.connect(self.apply_audio_setup_now)
+        self.hpf.editingFinished.connect(self.apply_audio_setup_now)
         self.level.valueChanged.connect(self.apply_output_level_change)
 
     def _combo_data(self, combo: QComboBox) -> Any:
@@ -1114,7 +1149,7 @@ class AudioSetupPane(QWidget):
             ("audio", "out_dev_hostapi"): out_api,
             ("audio", "fs"): self._combo_data(self.fs),
             ("audio", "wasapi_exclusive"): self.wasapi.isChecked(),
-            ("sweep", "naming_convention"): self.naming.currentText(),
+            ("sweep", "sweep_start_hz"): self.sweep_start.currentData(),
             ("sweep", "sweep_dur_s"): self.sweep_dur.value(),
             ("sweep", "sweep_level_dbfs"): self.level.value(),
             ("sweep", "num_sweeps"): int(self.num_sweeps.value()),
@@ -1128,11 +1163,9 @@ class AudioSetupPane(QWidget):
             ("sweep", "post_sil_ms"): self.post_sil.value(),
             ("sweep", "mic_tail_taper_ms"): self.taper.value(),
             ("sweep", "debug_saves"): True,
-            ("sweep", "h2_test_db"): _normalize_decimal_text(self.h2.text()),
-            ("sweep", "h3_test_db"): _normalize_decimal_text(self.h3.text()),
-            ("sweep", "max_capture_retries"): int(self.max_retries.value()),
-            ('sweep', 'stop_on_capture_failure'): self.stop_on_capture_failure.isChecked(),
-            **{("sweep", key): control.isChecked()
+            ("audio", "max_capture_retries"): int(self.max_retries.value()),
+            ('audio', 'stop_on_capture_failure'): self.stop_on_capture_failure.isChecked(),
+            **{("audio", key): control.isChecked()
                for key, control in self.detector_controls.items()},
         }
         try:
@@ -1234,6 +1267,48 @@ class AudioSetupPane(QWidget):
             return None
         return calibration
 
+    def _toggle_readout_units(self):
+        self._readout_millivolts = not self._interface_in_millivolts
+        self.update_sweep_voltage_label()
+
+    def _toggle_input_units(self):
+        self._input_millivolts = not self._input_millivolts
+        scale = 1000 if self._input_millivolts else 1
+        field = self.voltage_output_vrms
+        field.blockSignals(True)
+        field.setMaximum(1000 * scale)
+        field.setDecimals(4 if self._input_millivolts else 7)
+        field.setSingleStep(1 if self._input_millivolts else 0.001)
+        field.setValue(self._output_volts * scale)
+        field.blockSignals(False)
+        field._unit_label.setText("mVrms" if self._input_millivolts else "Vrms")
+
+    def _output_edited(self, value):
+        self._output_volts = value / (1000 if self._input_millivolts else 1)
+        if self._gain_mode == 2:
+            self._gain_edited(self.voltage_amp_gain.value())
+
+    def _gain_edited(self, value):
+        if self._gain_mode == 0:
+            self._gain_db = value
+        else:
+            ratio = value if self._gain_mode == 1 else (
+                value / self._output_volts if self._output_volts else 0)
+            self._gain_db = 20 * math.log10(ratio) if ratio > 0 else None
+
+    def _cycle_gain_mode(self):
+        self._gain_mode = (self._gain_mode + 1) % 3
+        ratio = 0 if self._gain_db is None else 10 ** (self._gain_db / 20)
+        field = self.voltage_amp_gain
+        field.blockSignals(True)
+        field.setDecimals((2, 8, 7)[self._gain_mode])
+        field.setSingleStep(0.1 if self._gain_mode == 0 else 0.001)
+        field.setSpecialValueText("" if self._gain_mode == 0 else " ")
+        field.setRange(*((-120, 120), (0, 1e6), (0, 1e9))[self._gain_mode])
+        field.setValue((self._gain_db or 0, ratio, self._output_volts * ratio)[self._gain_mode])
+        field._unit_label.setText(("dB", "×", "Vrms")[self._gain_mode])
+        field.blockSignals(False)
+
     def update_sweep_voltage_label(self) -> None:
         if not hasattr(self, "sweep_level_voltage"):
             return
@@ -1245,11 +1320,12 @@ class AudioSetupPane(QWidget):
         interface_vrms = calibration["output_vrms"] * 10.0 ** (
             (self.level.value() - calibration["output_level_dbfs"]) / 20.0
         )
-        text = f"{_format_vrms(interface_vrms)} interface output"
+        self._interface_in_millivolts = interface_vrms < 1 if self._readout_millivolts is None else self._readout_millivolts
+        text = f"{_format_vrms(interface_vrms, self._readout_millivolts)} interface output"
         amp_gain = calibration.get("amplifier_gain_db")
         if amp_gain is not None:
             speaker_vrms = interface_vrms * 10.0 ** (amp_gain / 20.0)
-            text += f" / {_format_vrms(speaker_vrms)} speaker input"
+            text += f" / {speaker_vrms:.2f} Vrms speaker input"
         self.sweep_level_voltage.setText(text)
         self.sweep_level_voltage.setVisible(True)
 
@@ -1287,8 +1363,8 @@ class AudioSetupPane(QWidget):
         try:
             calibration = project.build_voltage_calibration(
                 self.level.value(),
-                self.voltage_output_vrms.value(),
-                self.voltage_amp_gain.value() if self.voltage_amp_gain.value() != 0.0 else None,
+                self._output_volts,
+                self._gain_db,
             )
         except ValueError as exc:
             QMessageBox.warning(self, "Voltage Calibration", str(exc))
@@ -1304,8 +1380,8 @@ class AudioSetupPane(QWidget):
         try:
             calibration = project.build_voltage_calibration(
                 self.level.value(),
-                self.voltage_output_vrms.value(),
-                self.voltage_amp_gain.value() if self.voltage_amp_gain.value() != 0.0 else None,
+                self._output_volts,
+                self._gain_db,
                 self.held_voltage_input_dbfs,
                 self.mic_sensitivity.value(),
             )

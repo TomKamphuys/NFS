@@ -1,5 +1,7 @@
 """Convert recorded sweeps to impulse responses without opening audio hardware."""
 
+from dataclasses import dataclass
+import hashlib
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -368,6 +370,40 @@ class AlignmentEngine:
         return avg_mic.astype(np.float32), avg_loop.astype(np.float32), mic_slices, psr
 
 
+@dataclass
+class LoopbackCorrection:
+    key: tuple
+    inverse: np.ndarray
+    playback: np.ndarray
+    kernel: np.ndarray
+    advance: int
+    metadata: dict
+    source: np.ndarray
+    source_field: str
+    fft_size: int = 0
+    spectrum: np.ndarray | None = None
+
+    def apply(self, impulse: np.ndarray) -> np.ndarray:
+        # Use the same linear-convolution padding as fftconvolve, but retain
+        # the filter FFT for the next point if the transform length matches.
+        size = scipy.fft.next_fast_len(len(impulse) + len(self.kernel) - 1, real=True)
+        if self.fft_size != size:
+            self.spectrum = scipy.fft.rfft(self.kernel, n=size)
+            self.fft_size = size
+        corrected = scipy.fft.irfft(scipy.fft.rfft(impulse, n=size) * self.spectrum, n=size)
+        return corrected[self.advance:self.advance + len(impulse)]
+
+
+@dataclass
+class MeasurementSetFilters:
+    """Filters held only during a single measurement set."""
+
+    inverse: np.ndarray | None = None
+    inverse_key: tuple = ()
+    inverse_spectrum: np.ndarray | None = None
+    correction: LoopbackCorrection | None = None
+
+
 class DeconvolutionEngine:
     """Turn a recorded sweep into its linear and harmonic impulse responses."""
 
@@ -607,6 +643,58 @@ class DeconvolutionEngine:
         }
         return kernel, advance
 
+    def _inverse_spectrum(self, inv_data, nfft, protection_filter, filters):
+        protection = None if protection_filter is None else (
+            protection_filter, protection_filter.hpf_correction, protection_filter.hpf_corr_db_cap)
+        key = (nfft, protection)
+        if filters is not None and filters.inverse is inv_data and filters.inverse_key == key:
+            return filters.inverse_spectrum
+
+        spectrum = np.fft.rfft(inv_data, n=nfft)
+        if protection_filter:
+            spectrum = spectrum * protection_filter.get_correction_mask(len(spectrum))
+        if filters is not None:
+            filters.inverse = inv_data
+            filters.inverse_key = key
+            filters.inverse_spectrum = spectrum
+        return spectrum
+
+    def _measurement_set_correction(self, filters, loop_data, reference_data, inv_data,
+                                    log_sweep_rate, origin, sweep_samples, loop_valid_samples):
+        key = (self.fs, log_sweep_rate, origin, sweep_samples)
+        playback = reference_data[:sweep_samples]
+        correction = filters.correction
+        if (correction is not None and correction.key == key and correction.inverse is inv_data
+                and np.array_equal(correction.playback, playback)):
+            # The detector and marker alignment still run per capture. Check the
+            # sweep itself as well, even when golden loopback detection is off.
+            loop_data = np.asarray(loop_data)
+            if loop_data.ndim != 1 or len(loop_data) < sweep_samples or not np.all(np.isfinite(loop_data)):
+                raise ValueError("Loopback correction needs finite, complete aligned sweeps")
+            if loop_valid_samples is not None and (
+                    not isinstance(loop_valid_samples, (int, np.integer))
+                    or not sweep_samples <= loop_valid_samples <= len(loop_data)):
+                raise ValueError("Invalid clean loopback capture length")
+            current_peak = np.max(np.abs(loop_data[:sweep_samples]))
+            if current_peak < correction.metadata["source_sweep_peak"] * 1e-5:
+                raise ValueError("Loopback sweep is missing or too weak for correction")
+        else:
+            kernel, advance = self._loopback_kernel(
+                loop_data, reference_data, inv_data, log_sweep_rate,
+                inverse_origin_sample=origin, sweep_samples=sweep_samples,
+                loop_valid_samples=loop_valid_samples)
+            source = np.array(loop_data, copy=True, order="C")
+            digest = hashlib.sha256(source.tobytes()).hexdigest()
+            source_field = f"correction_loopback_{digest}"
+            metadata = dict(self.last_loopback_correction, source_field=source_field,
+                            source_valid_samples=None if loop_valid_samples is None else int(loop_valid_samples),
+                            source_reference_samples=len(reference_data),
+                            source_sweep_peak=float(np.max(np.abs(source[:sweep_samples]))))
+            correction = LoopbackCorrection(key, inv_data, playback.copy(), kernel, advance, metadata, source, source_field)
+            filters.correction = correction
+        self.last_loopback_correction = dict(correction.metadata)
+        return correction
+
     def process_ir(self, mic_data: np.ndarray, inv_data: np.ndarray, protection_filter: Optional[ProtectionFilter] = None,
                    linear_ir_samples: Optional[int] = None, *,
                    loop_data: Optional[np.ndarray] = None,
@@ -614,7 +702,8 @@ class DeconvolutionEngine:
                    log_sweep_rate: Optional[float] = None,
                    inverse_origin_sample: Optional[int] = None,
                    sweep_samples: Optional[int] = None,
-                   loop_valid_samples: Optional[int] = None) -> Tuple[np.ndarray, np.ndarray]:
+                   loop_valid_samples: Optional[int] = None,
+                   filters: MeasurementSetFilters | None = None) -> Tuple[np.ndarray, np.ndarray]:
         """
         Performs deconvolution to extract the Impulse Response.
 
@@ -624,6 +713,8 @@ class DeconvolutionEngine:
         loopback correction of both returned records. Omitting them retains
         the original digital-only result. Reference data is the actual clean
         digital playback, before any speaker-only protection filter.
+        A measurement-set filter cache retains the correction estimated from its
+        first valid loopback and reuses filter transforms at matching FFT sizes.
         Generated extended inverses require inverse_origin_sample from their
         SweepGenerator and sweep_samples (the playback length). This controls
         the default export length and
@@ -654,13 +745,7 @@ class DeconvolutionEngine:
         # rfft (real FFT) is used since our time-domain signals are purely real,
         # which is faster and saves memory compared to a full complex FFT.
         mic_spectrum = np.fft.rfft(mic_data, n=nfft)
-        inverse_spectrum = np.fft.rfft(inv_data, n=nfft)
-
-        # Optionally compensate the *speaker protection* high-pass filter.
-        # This is separate from the electrical reference's linear correction.
-        if protection_filter:
-            hpf_mask = protection_filter.get_correction_mask(len(inverse_spectrum))
-            inverse_spectrum = inverse_spectrum * hpf_mask
+        inverse_spectrum = self._inverse_spectrum(inv_data, nfft, protection_filter, filters)
 
         # 2. Recover the uncorrected full IR, including earlier harmonic responses.
         # Multiply spectra, then transform back: this is convolution of the
@@ -669,11 +754,17 @@ class DeconvolutionEngine:
         h_full = np.fft.irfft(mic_spectrum * inverse_spectrum, n=nfft)[:n_conv]
         # 3. Apply the separately designed linear interface correction, if requested.
         if loop_data is not None:
-            kernel, advance = self._loopback_kernel(
-                loop_data, reference_data, inv_data, log_sweep_rate,
-                inverse_origin_sample=origin, sweep_samples=sweep_samples,
-                loop_valid_samples=loop_valid_samples)
-            h_full = scipy.signal.fftconvolve(h_full, kernel, mode='full')[advance:advance + n_conv]
+            if filters is not None:
+                correction = self._measurement_set_correction(
+                    filters, loop_data, reference_data, inv_data, log_sweep_rate,
+                    origin, sweep_samples, loop_valid_samples)
+                h_full = correction.apply(h_full)
+            else:
+                kernel, advance = self._loopback_kernel(
+                    loop_data, reference_data, inv_data, log_sweep_rate,
+                    inverse_origin_sample=origin, sweep_samples=sweep_samples,
+                    loop_valid_samples=loop_valid_samples)
+                h_full = scipy.signal.fftconvolve(h_full, kernel, mode='full')[advance:advance + n_conv]
         # 4. Restore the public timing convention without searching for the DUT peak.
         # Discard only the additional pre-history used by the inverse. The
         # returned full record retains its sweep_samples-1 time origin, so
@@ -791,13 +882,16 @@ class SweepToIR:
         )
 
 
-    def _process_capture(self, result: Dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+    def _process_capture(self, result: Dict[str, Any], *,
+                         filters: MeasurementSetFilters | None = None) -> tuple[np.ndarray, np.ndarray]:
         correction = {}
         if self.cap.get('loopback_correction', True):
             correction = dict(loop_data=result['rx_loop_aligned'],
                               reference_data=result['tx_ref_signal'],
                               log_sweep_rate=self.sweep_gen.log_sweep_rate,
                               loop_valid_samples=result['capture_metadata'].get('loop_valid_samples'))
+        if filters is not None:
+            correction['filters'] = filters
         ir_full, ir_linear = self.deconv_engine.process_ir(
             result['rx_mic_conditioned'], result['inv_sweep'], self.protection_filter,
             inverse_origin_sample=result['capture_metadata'].get('inverse_origin_sample'),
@@ -807,7 +901,7 @@ class SweepToIR:
             self.deconv_engine.last_loopback_correction)
         # Keep the archive field for older readers; the output HPF was removed.
         result['capture_metadata']['ir_highpass_hz'] = 0.0
-        if correction:
+        if 'loop_data' in correction:
             logger.info("Linear loopback correction applied (harmonics excluded; "
                         "700–1300 Hz gain preserved; marker alignment unchanged)")
         return ir_full, ir_linear

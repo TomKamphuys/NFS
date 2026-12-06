@@ -178,7 +178,8 @@ def dataset_identity(folder):
     folder = Path(folder)
     return tuple(sorted((str(path.relative_to(folder)), path.stat().st_size, path.stat().st_mtime_ns)
                         for path in folder.rglob('*') if path.is_file() and not path.is_symlink()
-                        and path.suffix.lower() in ('.wav', '.blacklisted', '.npz', '.json')
+                        and (path.suffix.lower() in ('.wav', '.blacklisted', '.npz', '.json')
+                             or path == folder / 'debug' / 'metrics.jsonl')
                         and path != folder / REVIEW_REPORT_NAME))
 
 
@@ -198,7 +199,8 @@ def analysis_deletion_plan(folder):
         for path in root.rglob('*'):
             if path.is_symlink() or path.is_junction() or not path.resolve().is_relative_to(folder):
                 raise ValueError('Analysis data contains an external link')
-            if path.is_file() and path.suffix.lower() in ('.wav', '.npz', '.json'):
+            if path.is_file() and (path.suffix.lower() in ('.wav', '.npz', '.json')
+                                   or path == folder / 'debug' / 'metrics.jsonl'):
                 stat = path.stat()
                 plan.append((str(path.relative_to(folder)), stat.st_size, stat.st_mtime_ns, stat.st_ino))
     return tuple(sorted(set(plan)))

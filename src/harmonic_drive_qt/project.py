@@ -10,13 +10,15 @@ from typing import Any, Callable, Dict, Optional
 
 from loguru import logger
 
+from nfs.dataset import (CAPTURE_SECTIONS, SYSTEM_SWEEP_KEYS, capture_error_section,
+                         capture_settings, locked_project, project_capture_settings)
+
 
 LEGACY_PROJECT_FILENAME = "project.json"
 APP_SECTION = "app"
 CALIBRATION_SECTION = "calibration"
 DEFAULT_PROJECT_NAME = "HALS_Project"
 TEMP_PROJECT_DIR = Path(tempfile.gettempdir()) / "HALS_working_project"
-GLOBAL_SWEEP_CONFIG_KEYS = {"sweep_level_dbfs", "retry_check_loopback_reference"}
 OBSOLETE_SWEEP_CONFIG_KEYS = {"retry_check_stream_health"}
 DEFAULT_CONFIG_FILENAME = "config_default.ini"
 NESTED_CALIBRATION_KEYS = {
@@ -135,6 +137,16 @@ def _notify_project_changed() -> None:
             logger.warning(f"Project change callback failed: {exc}")
 
 
+def read_saved_project(folder: Path) -> Dict[str, Any] | None:
+    folder = Path(folder)
+    candidates = sorted(folder.glob("*_project.json"))
+    path = candidates[0] if candidates else folder / LEGACY_PROJECT_FILENAME
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def set_project_dir(path: str | Path, config_file: str = "config.ini") -> Dict[str, Any]:
     global _project_dir, _project_data
     get_system_rft_default(config_file)
@@ -159,7 +171,7 @@ def set_project_dir(path: str | Path, config_file: str = "config.ini") -> Dict[s
         )
         _project_data = {"project_name": default_name}
 
-    if isinstance(_project_data.get("sweep_settings"), dict):
+    if not _project_data.get("capture_locked") and isinstance(_project_data.get("sweep_settings"), dict):
         _project_data["sweep_settings"] = _project_sweep_settings(_project_data["sweep_settings"])
     if not loaded_existing:
         sync_defaults_from_config(config_file, save=False)
@@ -177,21 +189,44 @@ def set_project_name(name: str) -> None:
 
 
 def save_project() -> None:
+    if locked_project(_project_dir):
+        raise ValueError("This project contains a measurement dataset. Save your settings in a new project folder.")
+    _write_project(get_project_json_path())
+
+
+def _write_project(path):
     _project_data.setdefault("stage1_vars", {}).setdefault("fdw_rft_ms", "0.0")
     _project_dir.mkdir(parents=True, exist_ok=True)
-    get_project_json_path().write_text(
-        json.dumps(_project_data, indent=4),
-        encoding="utf-8",
-    )
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, suffix=".tmp") as output:
+        temporary = Path(output.name)
+    try:
+        temporary.write_text(json.dumps(_project_data, indent=4), encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
-def save_project_to(project_folder: str | Path, project_name: str, config_file: str = "config.ini") -> Path:
+def save_project_to(project_folder: str | Path, project_name: str, config_file: str = "config.ini",
+                    *, begin_capture=False, overwrite=False) -> Path:
     """Persist the in-memory project snapshot into the selected measurement folder."""
     global _project_dir
     sync_from_config(config_file, save=False)
     set_project_name(project_name)
     target_dir = Path(project_folder).expanduser().resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
+
+    locked = locked_project(target_dir)
+    if locked and not (begin_capture and overwrite):
+        raise ValueError("This project is locked. Choose a new project folder.")
+    if (target_dir != _project_dir or overwrite) and _project_data.get("capture_locked"):
+        # Copy the Capture-owned configuration, leaving Studio results with the old dataset.
+        owned = {"project_name", "grid_vars", "dut_volume", "sweep_settings"}
+        settings = {key: value for key, value in _project_data.items() if key in owned}
+        settings["stage1_vars"] = {"fdw_rft_ms": _project_data.get("stage1_vars", {}).get("fdw_rft_ms", "0.0")}
+        settings["stage5_vars"] = {k: v for k, v in _project_data.get("stage5_vars", {}).items()
+                                   if k in PROJECT_CALIBRATION_KEYS}
+        _project_data.clear()
+        _project_data.update(settings)
 
     grid_vars = _project_data.get("grid_vars")
     if isinstance(grid_vars, dict):
@@ -205,7 +240,23 @@ def save_project_to(project_folder: str | Path, project_name: str, config_file: 
 
     _project_dir = target_dir
     apply_to_config(config_file)
-    save_project()
+    if begin_capture:
+        apply_system_calibration_to_project(config_file)
+        for section, settings in capture_settings(config_file).items():
+            _project_data[CAPTURE_SECTIONS[section]] = settings
+        parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
+        parser.read(config_file)
+        audio_section = parser.get("nfs", "audio", fallback="audio")
+        audio_record = dict(parser[audio_section]) if parser.has_section(audio_section) else {}
+        if parser.has_option("sweep", "sweep_level_dbfs"):
+            audio_record["sweep_level_dbfs"] = parser.getfloat("sweep", "sweep_level_dbfs")
+        audio_record.pop("max_capture_retries", None)
+        audio_record.pop("stop_on_capture_failure", None)
+        key = "retry_check_loopback_reference"
+        audio_record[key] = parser.getboolean(capture_error_section(parser, audio_section, key), key, fallback=True)
+        _project_data["audio_settings_used_at_time_of_capture"] = audio_record
+        _project_data["capture_locked"] = True
+    _write_project(locked[0] if locked else get_project_json_path())
     _notify_project_changed()
     return target_dir
 
@@ -310,17 +361,26 @@ def apply_to_config(config_file: str) -> bool:
             parser.add_section("scanner")
         parser.set("scanner", "reflection_free_time_ms", str(rft))
         changed = True
-    for project_key, section in (("sweep_settings", "sweep"), ("dut_volume", "dut_volume")):
-        settings = _project_data.get(project_key)
-        if not isinstance(settings, dict):
-            continue
-        if not parser.has_section(section):
-            parser.add_section(section)
-        for key, value in settings.items():
-            if section == "sweep" and key in GLOBAL_SWEEP_CONFIG_KEYS | OBSOLETE_SWEEP_CONFIG_KEYS:
-                continue
-            parser.set(section, key, str(value))
+    if _project_data.get("capture_locked"):
+        for section, settings in project_capture_settings(_project_data).items():
+            if not parser.has_section(section):
+                parser.add_section(section)
+            parser[section].update(settings)
             changed = True
+    else:
+        for section in ("sweep", "dut_volume"):
+            settings = _project_data.get(CAPTURE_SECTIONS[section])
+            if not isinstance(settings, dict):
+                continue
+            if not parser.has_section(section):
+                parser.add_section(section)
+            if section == "sweep":
+                settings = {"sweep_start_hz": "1", **settings}
+            for key, value in settings.items():
+                if section == "sweep" and key in SYSTEM_SWEEP_KEYS | OBSOLETE_SWEEP_CONFIG_KEYS:
+                    continue
+                parser.set(section, key, str(value))
+                changed = True
 
     grid_vars = _project_data.get("grid_vars")
     if isinstance(grid_vars, dict) and parser.has_section("motion_manager"):
@@ -549,7 +609,7 @@ def _project_sweep_settings(sweep_settings: Dict[str, Any]) -> Dict[str, Any]:
     return {
         key: value
         for key, value in sweep_settings.items()
-        if key not in GLOBAL_SWEEP_CONFIG_KEYS | OBSOLETE_SWEEP_CONFIG_KEYS
+        if key not in SYSTEM_SWEEP_KEYS | OBSOLETE_SWEEP_CONFIG_KEYS
     }
 
 

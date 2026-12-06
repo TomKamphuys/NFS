@@ -8,7 +8,8 @@ pytest.importorskip("PySide6.QtWidgets")
 
 from harmonic_drive_qt import project
 from harmonic_drive_qt.grid_pane import GridGeneratorPane
-from harmonic_drive_qt.qt_compat import QApplication, QMessageBox
+from harmonic_drive_qt.qt_compat import QApplication, QLabel, QMessageBox, QPushButton, QRect
+from harmonic_drive_qt.styles import app_stylesheet
 
 
 def _app():
@@ -52,6 +53,10 @@ def test_grid_pane_starts_with_blank_waypoints_and_no_default_grid_load(tmp_path
         assert pane.advanced_settings_group.isCheckable()
         assert not pane.advanced_settings_group.isChecked()
         assert pane.settings_content.isHidden()
+        assert pane.settings_content.isAncestorOf(pane.waypoint_inputs["top"][0])
+        assert pane.settings_content.isAncestorOf(pane.waypoint_inputs["bottom"][0])
+        assert not pane.settings_content.isAncestorOf(pane.num_points)
+        assert not pane.settings_content.isAncestorOf(pane.az_density)
         pane.advanced_settings_group.setChecked(True)
         assert not pane.settings_content.isHidden()
         pane.advanced_settings_group.setChecked(False)
@@ -192,3 +197,104 @@ def test_grid_generation_requires_waypoints_or_advanced_geometry(tmp_path, monke
         pane.shutdown()
         pane.sync_timer.stop()
         pane.deleteLater()
+
+
+def test_dut_waypoint_columns_stay_compact_and_aligned(qtbot, tmp_path):
+    app = _app()
+    config = tmp_path / "config.ini"
+    _write_config(config)
+    project.set_project_dir(tmp_path / "speaker", str(config))
+    old_stylesheet = app.styleSheet()
+    app.setStyleSheet(app_stylesheet())
+    pane = GridGeneratorPane(Mock(), str(config))
+    qtbot.addWidget(pane)
+    try:
+        pane.resize(1300, 900)
+        pane.show()
+        app.processEvents()
+        left = [pane.dut_inputs[key] for key in ("top", "bottom")]
+        right = [pane.waypoint_inputs[key] for key in
+                 ("tweeter", "ref_origin", "baffle_bot_l", "baffle_top_l", "baffle_top_r")]
+
+        for column in (left, right):
+            field_positions = []
+            for fields in column:
+                row = fields[0].parentWidget()
+                title = row.layout().itemAt(0).layout().itemAt(0).widget()
+                button = row.findChild(QPushButton)
+                assert row.width() > row.minimumSizeHint().width()
+                assert row.width() - button.geometry().right() - 1 == 5
+                assert fields[0].x() - title.geometry().right() - 1 == 10
+                assert [field.minimumWidth() for field in fields] == [62, 62, 62]
+                assert all(field.width() > 62 for field in fields)
+                assert max(field.width() for field in fields) - min(field.width() for field in fields) <= 1
+                coordinate_columns = [row.layout().itemAt(index).layout() for index in (2, 3, 4)]
+                for field, coordinate_column in zip(fields, coordinate_columns):
+                    caption = coordinate_column.itemAt(0).widget()
+                    assert coordinate_column.geometry().width() == max(field.width(), caption.sizeHint().width())
+                assert all(second.geometry().left() - first.geometry().right() - 1 == 4
+                           for first, second in zip(coordinate_columns, coordinate_columns[1:]))
+                field_positions.append(tuple(field.x() for field in fields) + (button.x(),))
+            assert len(set(field_positions)) == 1
+
+        volume_note = next(label for label in pane.findChildren(QLabel)
+                           if label.text().startswith("The volume"))
+        volume_row = left[0][0].parentWidget()
+        assert volume_note.wordWrap() and volume_note.width() == volume_row.width()
+        width_at_wide_size = left[0][0].width()
+        pane.resize(800, 900)
+        app.processEvents()
+        assert volume_note.width() == volume_row.width()
+        assert 62 <= left[0][0].width() < width_at_wide_size
+
+        required = {label.text() for label in pane.findChildren(QLabel) if "*" in label.text()}
+        assert {"Top Waypoint *", "Bot Waypoint *", "Tweeter Point *", "* Required"} <= required
+        required_note = next(label for label in pane.findChildren(QLabel) if label.text() == "* Required")
+        additional_points = next(label for label in pane.findChildren(QLabel) if label.text() == "Additional Points")
+        assert abs(required_note.mapToGlobal(required_note.rect().center()).y()
+                   - additional_points.mapToGlobal(additional_points.rect().center()).y()) <= 1
+        assert pane.layout().contentsMargins().right() == 0
+        point_field = pane.num_points.parentWidget()
+        density_field = pane.az_density.parentWidget()
+        assert point_field.width() == density_field.width() == max(
+            point_field.sizeHint().width(), density_field.sizeHint().width()
+        )
+    finally:
+        pane.close()
+        pane.sync_timer.stop()
+        pane.shutdown()
+        app.setStyleSheet(old_stylesheet)
+
+
+def test_viewer_toolbar_wraps_and_scrubber_shrinks(qtbot, tmp_path):
+    app = _app()
+    config = tmp_path / "config.ini"
+    _write_config(config)
+    project.set_project_dir(tmp_path / "speaker", str(config))
+    pane = GridGeneratorPane(Mock(), str(config))
+    qtbot.addWidget(pane)
+    try:
+        pane.resize(1400, 900)
+        pane.show()
+        app.processEvents()
+        wide_scrub = pane.scrub.width()
+        pane.resize(800, 900)
+        app.processEvents()
+        assert pane.scrub.width() < wide_scrub
+
+        toolbar = pane.scrub.parentWidget().layout().itemAt(1).layout()
+        items = [toolbar.itemAt(index) for index in range(toolbar.count())]
+        assert toolbar.minimumSize().width() == max(item.minimumSize().width() for item in items)
+        wide_width = toolbar.sizeHint().width()
+        narrow_width = wide_width // 2
+        assert toolbar.heightForWidth(narrow_width) > toolbar.heightForWidth(wide_width)
+
+        for width in (wide_width, narrow_width, wide_width):
+            toolbar.setGeometry(QRect(0, 0, width, toolbar.heightForWidth(width)))
+            geometry = [item.geometry() for item in items]
+            assert all(rect.right() < width for rect in geometry)
+            assert (len({rect.top() for rect in geometry}) > 1) == (width == narrow_width)
+    finally:
+        pane.close()
+        pane.sync_timer.stop()
+        pane.shutdown()

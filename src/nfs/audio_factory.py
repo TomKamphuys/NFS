@@ -9,6 +9,7 @@ from typing import Any
 
 from loguru import logger
 
+from .dataset import capture_error_section
 from . import _audio_backend as sd
 from . import registry
 from .audio import Audio, IAudio
@@ -76,6 +77,7 @@ class AudioFactory:
             raise KeyError(f"Config file missing [{sweep_section}] section")
 
         def parse_optional_float(s):
+            s = s.split(";", 1)[0].strip()
             return None if s.lower() == "none" else float(AudioFactory._normalize_decimal_text(s))
 
         def optional_config_int(key: str, fallback: int = -1) -> int:
@@ -156,15 +158,21 @@ class AudioFactory:
             'pre_sil_ms': AudioFactory._get_required_config(config, sweep_section, 'pre_sil_ms', float),
             'post_sil_ms': AudioFactory._get_required_config(config, sweep_section, 'post_sil_ms', float),
             'marker_gap_ms': 20.0,  # Fixed marker settling gap; adjust here if needed.
-            'max_capture_retries': config.getint(sweep_section, 'max_capture_retries', fallback=3),
-            'stop_on_capture_failure': config.getboolean(sweep_section, 'stop_on_capture_failure', fallback=False),
+            'max_capture_retries': config.getint(capture_error_section(config, audio_section, 'max_capture_retries', sweep_section),
+                                                 'max_capture_retries', fallback=3),
+            'stop_on_capture_failure': config.getboolean(capture_error_section(config, audio_section, 'stop_on_capture_failure', sweep_section),
+                                                        'stop_on_capture_failure', fallback=False),
             **{detector.enabled_key: config.getboolean(
-                sweep_section, detector.enabled_key, fallback=detector.default_enabled)
+                capture_error_section(config, audio_section, detector.enabled_key, sweep_section),
+                detector.enabled_key, fallback=detector.default_enabled)
                 for detector in DEFAULT_DETECTORS},
         }
 
         # Initialize core components
-        sweep_gen = SweepGenerator(fs, sweep_dur_s, f1=1.0, level_dbfs=sweep_level_dbfs)
+        start_hz = config.getint(sweep_section, "sweep_start_hz", fallback=10)
+        if start_hz not in (1, 10):
+            raise ValueError("Sweep start frequency must be 1 or 10 Hz")
+        sweep_gen = SweepGenerator(fs, sweep_dur_s, f1=start_hz, level_dbfs=sweep_level_dbfs)
         marker_gen = MarkerGenerator(fs, 100.0, (500.0, 5000.0), sweep_level_dbfs)
 
         alignment_engine = AlignmentEngine(
@@ -178,8 +186,8 @@ class AudioFactory:
         deconv_engine = DeconvolutionEngine(fs)
 
         # Gatekeeper logic for optional pipeline stages
-        h2_db = AudioFactory._get_required_config(config, sweep_section, 'H2_TEST_DB', parse_optional_float)
-        h3_db = AudioFactory._get_required_config(config, sweep_section, 'H3_TEST_DB', parse_optional_float)
+        h2_db = parse_optional_float(config.get(sweep_section, 'H2_TEST_DB', fallback='None'))
+        h3_db = parse_optional_float(config.get(sweep_section, 'H3_TEST_DB', fallback='None'))
         injector = HarmonicInjector(h2_db, h3_db) if (h2_db is not None or h3_db is not None) else None
 
         protect_hz = AudioFactory._get_required_config(config, sweep_section, 'PROTECT_HPF_HZ', parse_optional_float)

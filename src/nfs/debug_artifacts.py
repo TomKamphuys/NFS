@@ -62,6 +62,13 @@ class FileDebugArtifactHandler(DebugArtifactHandler):
     def save_metrics(self, metrics: dict, label: str, session_dir: Path) -> None:
         try:
             import json
+            from .dataset import measurement_root
+            root = measurement_root(session_dir)
+            if root and (root / "debug" / "reference.npz").is_file():
+                record = dict(capture=label, folder=Path(session_dir).relative_to(root).as_posix(), metrics=metrics)
+                with (root / "debug" / "metrics.jsonl").open("a", encoding="utf-8") as output:
+                    output.write(json.dumps(record) + "\n")
+                return
             filepath = self._debug_dir(session_dir) / f"{label}_metrics.json"
             with open(filepath, "w") as f:
                 json.dump(metrics, f, indent=4)

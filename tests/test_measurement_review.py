@@ -238,12 +238,15 @@ def test_review_navigation_uses_full_workspace_and_preserves_split(qtbot, tmp_pa
     class DummyPane(QWidget):
         saved = Signal()
         measurement_saved = Signal()
+        project_folder_changed = Signal(str)
         progress_event = Signal(dict)
         grid_saved = Signal(str, dict)
         def __init__(self, *args, **kwargs):
             super().__init__()
         def set_active(self, value):
             self.active = value
+        def unclipped_width(self):
+            return 540
         def refresh_all(self):
             pass
         def on_progress_event(self, event):
@@ -257,6 +260,38 @@ def test_review_navigation_uses_full_workspace_and_preserves_split(qtbot, tmp_pa
     backend.is_measurement_set_running.return_value = False
     window = main_window.MainWindow(backend, str(config))
     qtbot.addWidget(window)
+    assert window.width() == 1680
+    assert not window.metadata_button.isHidden()
+    assert "Unsaved project" in window.metadata_pane.toPlainText()
+    assert window.project_lock_indicator.isHidden()
+    assert window.metadata_lock_indicator.isHidden()
+    metadata_file = tmp_path / 'speaker_project.json'
+    metadata_file.write_text(json.dumps(dict(capture_locked=True, project_name="Speaker",
+        audio_settings_used_at_time_of_capture=dict(fs=48000, in_dev_name="Interface A", in_dev=10),
+        sweep_settings=dict(num_sweeps=3),
+        grid_vars=dict(wp_baffle_tr_phi=15, wp_baffle_tr_r=122, wp_baffle_tr_z=300))))
+    window._refresh_metadata()
+    assert not window.metadata_button.isHidden()
+    window.metadata_button.click()
+    assert window.workspace.currentWidget() is window.splitter
+    assert window.left_stack.currentWidget() is window.metadata_panel
+    assert window.metadata_pane.isReadOnly()
+    assert "Interface A (Device ID 10)" in window.metadata_pane.toPlainText()
+    assert not window.metadata_lock_indicator.isHidden()
+    assert not window.project_lock_indicator.isHidden()
+    assert window.metadata_lock_indicator.toolTip() == "Locked project"
+    assert window.metadata_button.icon().isNull()
+    assert "Baffle top right" in window.metadata_pane.toPlainText()
+    assert "15\u00b0 Phi, 122 mm R, 300 mm Z" in window.metadata_pane.toPlainText()
+    assert window.project_lock_indicator.toolTip() == "Locked project"
+    metadata_file.write_text(json.dumps(dict(project_name="Speaker", dut_volume=dict(top_phi=20))))
+    window._refresh_metadata()
+    assert not window.metadata_button.isHidden()
+    assert window.workspace.currentWidget() is window.splitter
+    assert window.left_stack.currentWidget() is window.metadata_panel
+    assert window.project_lock_indicator.isHidden()
+    assert window.metadata_lock_indicator.isHidden()
+    assert "20\u00b0 Phi" in window.metadata_pane.toPlainText()
     window.show_audio()
     window.show_review()
     pool = window.review_pane._pool

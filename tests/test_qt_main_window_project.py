@@ -54,6 +54,7 @@ def test_settings_rebuild_keeps_live_capture_progress_connected(monkeypatch, sec
 
     class ControlSignals(QWidget):
         measurement_saved = Signal()
+        project_folder_changed = Signal(str)
         progress_event = Signal(dict)
 
         def __init__(self, backend=None, require_session_folder=False):
@@ -62,6 +63,7 @@ def test_settings_rebuild_keeps_live_capture_progress_connected(monkeypatch, sec
     window = MainWindow.__new__(MainWindow)
     window.backend = Mock()
     window.require_session_folder = False
+    window.project_path = QLineEdit()
     window.left_stack = QStackedWidget()
     window.control_pane = ControlSignals()
     other_pane = QWidget()
@@ -121,6 +123,55 @@ def test_motion_preview_menu_defaults_on_and_respects_explicit_choice(tmp_path, 
     window.menu = window._build_menu()
 
     assert window.motion_preview_button.isHidden() is not visible
+
+
+def test_capture_locks_project_and_copy_is_editable(tmp_path):
+    import json
+    config = tmp_path / "config.ini"
+    _write_config(config)
+    from nfs.dataset import capture_settings, project_capture_settings
+
+    with config.open("a") as output:
+        output.write("\n[audio]\nfs = 48000\nmax_capture_retries = 5\nstop_on_capture_failure = False\n")
+    config.write_text(config.read_text().replace("num_sweeps = 1", "num_sweeps = 1\nsweep_level_dbfs = -19\nretry_check_loopback_reference = True"))
+    original = tmp_path / "tweeter"
+    project.set_project_dir(original, str(config))
+    project.save_project_to(original, "Tweeter", str(config), begin_capture=True)
+    path = project.get_project_json_path()
+    saved = json.loads(path.read_text())
+    assert saved["capture_locked"] is True
+    assert saved["sweep_settings"]["num_sweeps"] == "1"
+    audio = saved["audio_settings_used_at_time_of_capture"]
+    assert audio["fs"] == "48000"
+    assert audio["sweep_level_dbfs"] == -19
+    assert audio["retry_check_loopback_reference"] is True
+    assert {"max_capture_retries", "stop_on_capture_failure"}.isdisjoint(audio)
+    assert "sweep_level_dbfs" not in saved["sweep_settings"]
+    assert "audio_settings" not in saved
+    assert {"retry_check_loopback_reference", "max_capture_retries", "stop_on_capture_failure"}.isdisjoint(saved["sweep_settings"])
+    assert "nfs_capture" not in saved
+    assert project_capture_settings(saved) == capture_settings(config)
+    saved["studio_results"] = {"example": 1}
+    saved["sweep_settings"]["max_capture_retries"] = "9"  # Older locked projects stored this here.
+    path.write_text(json.dumps(saved))
+    project.set_project_dir(original, str(config))
+    config.write_text(config.read_text().replace("fs = 48000", "fs = 96000").replace("-19", "-12").replace("reference = True", "reference = False").replace("num_sweeps = 1", "num_sweeps = 3"))
+    assert project_capture_settings(saved) != capture_settings(config)
+    project.apply_to_config(str(config))
+    assert project_capture_settings(saved) == capture_settings(config)
+    assert "sweep_level_dbfs = -12" in config.read_text()
+    assert "fs = 96000" in config.read_text()
+    assert "retry_check_loopback_reference = False" in config.read_text()
+    assert "max_capture_retries = 5" in config.read_text()
+    assert "max_capture_retries = 9" not in config.read_text()
+    project.set_project_name("Woofer")
+    with pytest.raises(ValueError, match="measurement dataset"):
+        project.save_project()
+    project.save_project_to(tmp_path / "woofer", "Woofer", str(config))
+    copied = json.loads(project.get_project_json_path().read_text())
+    assert "capture_locked" not in copied
+    assert "studio_results" not in copied
+    assert json.loads(path.read_text()) == saved
 
 
 def test_qt_activating_session_folder_does_not_save_project_json(tmp_path):

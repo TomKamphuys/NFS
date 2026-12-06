@@ -11,6 +11,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from loguru import logger
 from nfs.capture_detection import DEFAULT_DETECTORS
+from nfs.dataset import CAPTURE_ERROR_KEYS
 
 # ---------------------------------------------------------------------------
 # Schema
@@ -150,15 +151,12 @@ EDITABLE_SCHEMA: Dict[str, List[SchemaEntry]] = {
         ("fs", "int", "Sample rate in Hz. Must match the device's configured rate.", None),
         ("wasapi_exclusive", "bool",
          "Request exclusive WASAPI mode. Only relevant on Windows when not using ASIO.", None),
+        ("max_capture_retries", "int", "Maximum capture attempts per measurement point.", None),
+        ("stop_on_capture_failure", "bool", "Stop the scan when a point exhausts all capture attempts.", None),
+        *[(detector.enabled_key, "bool", detector.description, None) for detector in DEFAULT_DETECTORS],
     ],
     "sweep": [
-        ("max_capture_retries", "int", "Maximum capture attempts per measurement point.", None),
-        ('stop_on_capture_failure', 'bool', 'Stop the scan when a point exhausts all capture attempts.', None),
-        *[(detector.enabled_key, "bool", detector.description, None)
-          for detector in DEFAULT_DETECTORS],
-        ("naming_convention", "choice",
-         "'tom' uses (r,phi,z).wav; 'dimitri' uses <orderID>_r..ph..z.._ir.wav.",
-         ["tom", "dimitri"]),
+        ("sweep_start_hz", "choice", "Sweep start frequency in Hz.", ["10", "1"]),
         ("sweep_dur_s", "float", "Total sweep array duration including silent guards, in seconds (minimum 0.1).", None),
         ("sweep_level_dbfs", "float",
          "Playback level in dBFS. Internally compensated so the IR retains level.", None),
@@ -178,10 +176,6 @@ EDITABLE_SCHEMA: Dict[str, List[SchemaEntry]] = {
         ("post_sil_ms", "float", "Room decay and repeat spacing, in ms. Includes interface latency; increase it if the sweep or decay tail is truncated.", None),
         ("mic_tail_taper_ms", "float",
          "Legacy setting; new captures use post_sil_ms for room decay and a fixed 10 ms end fade.", None),
-        ("h2_test_db", "opt_float",
-         "Inject 2nd harmonic at this dB level for distortion tests. 'None' to disable.", None),
-        ("h3_test_db", "opt_float",
-         "Inject 3rd harmonic at this dB level for distortion tests. 'None' to disable.", None),
     ],
     "scanner": [
         ("reflection_free_time_ms", "float",
@@ -433,6 +427,8 @@ def save_config_values(
         if not parser.has_section(section):
             parser.add_section(section)
         parser.set(section, key, _format_for_ini(kind, typed))
+        if section == "audio" and key in CAPTURE_ERROR_KEYS:
+            parser.remove_option("sweep", key)
 
     if parser.has_section("sweep"):
         for key in _OBSOLETE_SWEEP_KEYS:

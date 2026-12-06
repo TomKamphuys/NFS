@@ -47,14 +47,20 @@ def mock_config(tmp_path):
     return config_path
 
 
-def test_measure_ir_regression(mock_config, tmp_path, monkeypatch):
+@pytest.mark.parametrize("start_hz", [1, 10])
+def test_measure_ir_regression(mock_config, tmp_path, monkeypatch, start_hz):
     """Verify the complete export against the known simulated transfer function."""
+    if start_hz == 1:
+        with mock_config.open("a") as config:
+            config.write("sweep_start_hz = 1\n")
     monkeypatch.chdir(tmp_path)
     # Keep the existing deterministic mock noise without altering other tests' RNG.
     rng_state = np.random.get_state()
     try:
         np.random.seed(42)
         audio = AudioFactory.create(str(mock_config))
+        assert audio.sweep_gen.f1 == start_hz
+        assert audio.sweep_gen.T == 0.5
         audio.set_session_directory(tmp_path)
         result = audio.measure_ir(CylindricalPosition(100.0, 0.0, 10.0), "REGRESSION")
 

@@ -47,6 +47,27 @@ def choose(folder, number, excluded=False):
     review.save_state(folder, state)
 
 
+def test_numbered_coordinate_files_publish_and_restore(tmp_path):
+    folder = tmp_path / 'measurement_set'
+    rows = initial(folder)
+    debug = folder / 'debug'
+    debug.mkdir(exist_ok=True)
+    (debug / 'reference.npz').touch()
+    job = review.reserve_attempts(folder, rows)[0]
+    stem = NAME.removesuffix('_ir.wav')
+    assert Path(job['folder']) == Path('review_attempts') / stem
+    assert job['archived'] == stem + '_002_ir.wav'
+    original = (folder / NAME).read_bytes()
+    second = write_ir(folder / job['folder'], job['archived'], gain=.5)
+    review.complete_attempt(folder, job, {})
+    choose(folder, 2)
+    review.accept_capture_list(folder)
+    assert (folder / NAME).read_bytes() == second.read_bytes()
+    choose(folder, 1)
+    review.accept_capture_list(folder)
+    assert (folder / NAME).read_bytes() == original
+
+
 def test_attempts_are_immutable_and_approval_is_explicit(tmp_path):
     rows = initial(tmp_path)
     original = (tmp_path/NAME).read_bytes()
@@ -89,6 +110,7 @@ def test_exclude_and_restore_are_approved_without_losing_alternatives(tmp_path):
 def test_stopped_and_failed_attempts_keep_original_active(tmp_path):
     rows = initial(tmp_path)
     job = review.reserve_attempts(tmp_path, rows)[0]
+    assert Path(job['folder']).as_posix() == 'review_attempts/002'
     review.complete_attempt(tmp_path, job, error='Stopped')
     point = review.load_state(tmp_path)['points'][NAME]
     assert point['active'] == point['chosen'] == 1
@@ -352,7 +374,8 @@ def test_full_set_auto_review_waits_until_acquisition_thread_finishes(qtbot, tmp
         assert not calls
 
 
-def test_backend_recapture_uses_audio_owner_and_preserves_existing_nfs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reopened", [False, True])
+def test_backend_recapture_uses_audio_owner_and_preserves_existing_nfs(tmp_path, monkeypatch, reopened):
     from harmonic_drive_qt.backend import BackendManager
     from nfs.motion_manager import MotionManagerFactory
     folder = tmp_path/'measurement_set'
@@ -370,6 +393,16 @@ def test_backend_recapture_uses_audio_owner_and_preserves_existing_nfs(tmp_path,
     backend.nfs = nfs
     backend.stop_sine = Mock()
     backend.reload_nfs = Mock(side_effect=AssertionError('Must preserve current grid and log'))
+    if reopened:
+        from harmonic_drive_qt import project
+        project.set_project_dir(tmp_path, str(config))
+        project.save_project_to(tmp_path, "Test", str(config), begin_capture=True)
+        project.set_project_dir(tmp_path / "other", str(config))
+        project.set_project_dir(tmp_path, str(config))
+        project.apply_to_config(str(config))
+        (folder / "debug").mkdir(exist_ok=True)
+        (folder / "debug" / "reference.npz").touch()
+        backend.reload_nfs = Mock()
     manager = object()
     made = []
     def factory(*args, **kwargs):

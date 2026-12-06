@@ -54,10 +54,14 @@ def _config_bool(config_file: str, section: str, key: str, fallback: bool) -> bo
     return _parse_bool(_strip_inline_comment(raw))
 
 
+MACHINE_PANEL_SIDE_PADDING = 6
+
+
 class ControlPane(QWidget):
     progress_event = Signal(dict)
     detector_event = Signal(object)
     measurement_saved = Signal()
+    project_folder_changed = Signal(str)
 
     def __init__(
         self,
@@ -106,7 +110,9 @@ class ControlPane(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         self.setStyleSheet("background-color: #ffffff;")
         scroll = QScrollArea()
+        self._control_scroll = scroll
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setMinimumWidth(0)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
@@ -139,6 +145,29 @@ class ControlPane(QWidget):
         layout.addWidget(self._build_measurement_group())
         layout.addStretch(1)
 
+    def unclipped_width(self) -> int:
+        scroll = self._control_scroll
+        content_width = scroll.widget().minimumSizeHint().width()
+        scrollbar_width = scroll.verticalScrollBar().sizeHint().width()
+        return content_width + scrollbar_width + 2 * scroll.frameWidth()
+
+    @staticmethod
+    def _panel_label(title: str, color: str) -> QLabel:
+        label = QLabel("\n".join(title))
+        left_padding = 2
+        right_padding = left_padding + MACHINE_PANEL_SIDE_PADDING
+        divider_width = 2
+        label.setStyleSheet(
+            f"background: #000000; color: {color}; font-weight: 900; font-size: 11px; border: none;"
+            f" padding-left: {left_padding}px; padding-right: {right_padding}px;"
+            f" border-radius: 0; border-right: {divider_width}px solid #1f2937;"
+        )
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.ensurePolished()
+        width = max(label.fontMetrics().horizontalAdvance(letter) for letter in "DROMVECS")
+        label.setFixedWidth(width + left_padding + right_padding + divider_width)
+        return label
+
     def _build_position_group(self, title: str, machine: bool = False) -> QFrame:
         frame = QFrame()
         frame.setObjectName("DroFrame")
@@ -146,23 +175,14 @@ class ControlPane(QWidget):
         frame.setMinimumHeight(72)
         frame.setMaximumHeight(86)
         grid = QGridLayout(frame)
-        grid.setContentsMargins(0, 7, 0, 8)
+        grid.setContentsMargins(MACHINE_PANEL_SIDE_PADDING, 10, MACHINE_PANEL_SIDE_PADDING, 10)
         grid.setHorizontalSpacing(0)
         grid.setVerticalSpacing(0)
         
-        # Add a small vertical title block on the left
-        title_label = QLabel(title[0] + "\n" + title[1] + "\n" + title[2])
-        title_label.setStyleSheet(
-            f"color: {'#ff8c00' if machine else '#7eff00'}; font-weight: 900; font-size: 10px; "
-            "background: #000000; border: none; border-right: 2px solid #1f2937;"
-        )
-        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_label.setFixedWidth(40)
-        grid.addWidget(title_label, 0, 0, 2, 1)
+        color = "#ff8c00" if machine else "#7eff00"
+        grid.addWidget(self._panel_label(title, color), 0, 0, 2, 1)
 
         labels = {}
-        color = "#ff8c00" if machine else "#7eff00"
-        
         columns = [("PHI DEG", "T"), ("RADIUS MM", "R"), ("HEIGHT MM", "Z"), ("STATUS MODE", "STATE")]
         
         for col, (display_name, axis) in enumerate(columns):
@@ -195,26 +215,36 @@ class ControlPane(QWidget):
         frame = QFrame()
         frame.setStyleSheet("background-color: #000000; border-radius: 6px; border: 2px solid #1f2937;")
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setContentsMargins(MACHINE_PANEL_SIDE_PADDING, 10, MACHINE_PANEL_SIDE_PADDING, 10)
         layout.setSpacing(10)
 
         # M O V E label
         main_h = QHBoxLayout()
-        main_h.setSpacing(8)
-        move_label = QLabel("M\nO\nV\nE")
-        move_label.setStyleSheet("color: #2f67b7; font-weight: 900; font-size: 11px; border: none;")
-        move_label.setFixedWidth(28)
-        move_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        main_h.addWidget(move_label)
+        main_h.setSpacing(4)
+        main_h.addWidget(self._panel_label("MOVE", "#2f67b7"))
 
         jog_layout = QVBoxLayout()
-        jog_layout.setSpacing(4)
+        jog_layout.setSpacing(3)
+        jog_rows = []
         for axis, left, right, unit, left_method, right_method in [
             ("PHI", "CW", "CCW", "deg", "rotate_cw", "rotate_ccw"),
             ("RADIUS", "IN", "OUT", "mm", "move_in", "move_out"),
-            ("HEIGHT", "DOWN", "UP", "mm", "move_down", "move_up"),
+            ("HEIGHT", "DWN", "UP", "mm", "move_down", "move_up"),
         ]:
-            jog_layout.addLayout(self._jog_row(axis, left, right, unit, left_method, right_method))
+            row = self._jog_row(axis, left, right, unit, left_method, right_method)
+            jog_layout.addLayout(row)
+            jog_rows.append(row)
+
+        for column in (
+            [row.itemAt(0).widget() for row in jog_rows],
+            [row.itemAt(row.count() - 1).widget() for row in jog_rows],
+        ):
+            width = max(button.fontMetrics().horizontalAdvance(button.text()) for button in column) + 6
+            for button in column:
+                button.setStyleSheet(button.styleSheet().replace(
+                    "min-width: 0px;", f"min-width: {width}px; max-width: {width}px;"
+                ))
+                button.setFixedSize(width, 34)
         
         main_h.addLayout(jog_layout)
         layout.addLayout(main_h)
@@ -257,7 +287,7 @@ class ControlPane(QWidget):
 
     def _jog_row(self, axis: str, left: str, right: str, unit: str, left_method: str, right_method: str) -> QHBoxLayout:
         row = QHBoxLayout()
-        row.setSpacing(5)
+        row.setSpacing(3)
         
         def button_style(value: int) -> str:
             palette = {
@@ -311,16 +341,8 @@ class ControlPane(QWidget):
         right_btn.clicked.connect(lambda _checked=False, m=right_method, v=120: self._run_jog(m, v))
         self._jog_buttons.append(right_btn)
 
-        for button in (left_btn, right_btn):
-            button.ensurePolished()
-        direction_width = max(
-            64,
-            *(button.fontMetrics().horizontalAdvance("DOWN") + 16 for button in (left_btn, right_btn)),
-        )
-        for button in (left_btn, right_btn):
-            button.setStyleSheet(direction_style.replace("min-width: 0px;", f"min-width: {direction_width}px; max-width: {direction_width}px;"))
-            button.setFixedSize(direction_width, 34)
-        
+        left_btn.ensurePolished()
+        right_btn.ensurePolished()
         return row
 
     def _build_height_offset_group(self) -> QGroupBox:
@@ -487,7 +509,9 @@ class ControlPane(QWidget):
     def take_single_measurement(self) -> None:
         if not self._ensure_session_folder():
             return
-        self._save_measurement_project_snapshot()
+        from nfs.dataset import locked_project
+        if not locked_project(project.get_project_dir()):
+            self._save_measurement_project_snapshot()
         self._run_measurement_backend(self.backend.take_single_measurement)
 
     def test_sweep(self) -> None:
@@ -613,21 +637,35 @@ class ControlPane(QWidget):
             if not self._check_unsafe_points_before_measurement():
                 return
             overwrite = False
-            if self._measurement_outputs_exist(project.get_project_dir()):
-                result = QMessageBox.question(
-                    self,
-                    "Measurement Output Already Exists",
-                    "This measurement folder already contains measurement output.\n\n"
-                    "Overwrite the previous output and start again?",
-                    QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes,
-                    QMessageBox.StandardButton.Cancel,
-                )
-                if result != QMessageBox.StandardButton.Yes:
+            from nfs.dataset import locked_project
+            existing = locked_project(project.get_project_dir())
+            if existing or self._measurement_outputs_exist(project.get_project_dir()):
+                prompt = QMessageBox(self)
+                prompt.setWindowTitle("Existing measurement dataset")
+                prompt.setText("Overwrite the existing measurement dataset, including measurement review and post-processing results?")
+                replace = prompt.addButton("Overwrite", QMessageBox.ButtonRole.DestructiveRole)
+                duplicate = prompt.addButton("Create new project", QMessageBox.ButtonRole.ActionRole)
+                cancel = prompt.addButton(QMessageBox.StandardButton.Cancel)
+                prompt.setDefaultButton(cancel)
+                prompt.exec()
+                if prompt.clickedButton() == duplicate:
+                    from .qt_compat import QFileDialog
+                    destination = QFileDialog.getExistingDirectory(self, "Choose an empty project folder")
+                    if not destination:
+                        return
+                    if any(Path(destination).iterdir()):
+                        QMessageBox.warning(self, "Create new project", "Choose an empty folder for the new project.")
+                        return
+                    project.save_project_to(destination, project.get_project_name(), self.backend.config_file)
+                    self.backend.set_project_dir(Path(destination))
+                    self.project_folder_changed.emit(destination)
+                elif prompt.clickedButton() == replace:
+                    overwrite = True
+                    self._clear_measurement_outputs(project.get_project_dir())
+                else:
                     return
-                overwrite = True
-                self._clear_measurement_outputs(project.get_project_dir())
             title = project.get_project_name() or project.DEFAULT_PROJECT_NAME
-            self._save_measurement_project_snapshot()
+            self._save_measurement_project_snapshot(begin_capture=True, overwrite=overwrite)
             self.refresh_grid_readout()
             self._last_error_notified = None
             self.backend.start_measurement_set(
@@ -710,11 +748,11 @@ class ControlPane(QWidget):
                 unique.append(s)
         return unique
 
-    def _save_measurement_project_snapshot(self) -> None:
+    def _save_measurement_project_snapshot(self, **options) -> None:
         title = project.get_project_name() or project.DEFAULT_PROJECT_NAME
         project.set_project_name(title)
         project.apply_system_calibration_to_project(self.backend.config_file)
-        saved_dir = project.save_project_to(project.get_project_dir(), title, self.backend.config_file)
+        saved_dir = project.save_project_to(project.get_project_dir(), title, self.backend.config_file, **options)
         self.backend.set_project_dir(saved_dir)
 
     def _load_grid_readout_points(self) -> None:

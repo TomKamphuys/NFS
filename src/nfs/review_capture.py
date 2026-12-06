@@ -97,7 +97,10 @@ def load_capture_reference(folder, row):
         if not reference.is_relative_to(debug):
             raise ValueError('Reference path is outside analysis directory')
     else:
-        references = sorted((debug / 'references').glob('*/*.npz'))
+        from .dataset import measurement_root
+        root = measurement_root(folder)
+        shared = root / 'debug' / 'reference.npz' if root else None
+        references = [shared] if shared and shared.is_file() else sorted((debug / 'references').glob('*/*.npz'))
         if len(references) != 1:
             raise ValueError('No unambiguous capture-to-reference association')
         reference = references[0]

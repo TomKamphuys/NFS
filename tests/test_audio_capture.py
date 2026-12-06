@@ -115,6 +115,7 @@ def make_engine(first=False, injected=False):
         naming_convention="dimitri",
         max_capture_retries=3,
         retry_check_stream_health=False,
+        retry_check_loopback_reference=False,
     )
     return audio.Audio(
         hw,
@@ -500,6 +501,30 @@ def setup_capture(monkeypatch, tmp_path):
     monkeypatch.setattr(engine, '_run_sweep', lambda: result)
     return engine, result
 
+def test_locked_set_replays_raw_capture_and_shares_reference_with_recapture(monkeypatch, tmp_path):
+    import soundfile as sf
+    from nfs.review_capture import load_capture_reference
+
+    (tmp_path / 'speaker_project.json').write_text('{"capture_locked": true}')
+    root = tmp_path / 'measurement_set'
+    for folder in (root, root / 'review_attempts' / 'point' / '002'):
+        engine, capture = setup_capture(monkeypatch, tmp_path)
+        engine.set_session_directory(root)
+        engine.set_capture_output_directory(folder)
+        result = engine.measure_ir(CylindricalPosition(100, 0, 0), save=True)
+        raw = next((folder / 'debug').glob('*_capture.wav'))
+        metadata, _, _ = load_capture_reference(folder, {'filename': raw.name.replace('_capture.wav', '_ir.wav')})
+        samples, _ = sf.read(raw, dtype='float32')
+        with np.load(root / 'debug' / 'reference.npz', allow_pickle=False) as archive:
+            replay = dict(capture_metadata=metadata['layout'], raw_recordings=samples.T,
+                          digital_reference={key: archive[key] for key in capture['digital_reference']})
+        processor = engine._ir_component()
+        _, linear = processor._process_capture(processor._align_capture(replay))
+        np.testing.assert_allclose(linear, result['ir_linear'], atol=1e-6)
+    assert len(list(root.rglob('*.npz'))) == 1
+    assert not list(root.rglob('*_capture.json'))
+
+
 def test_scan_shares_reference_and_single_measurements_start_new_sessions(monkeypatch, tmp_path):
     engine, captured = setup_capture(monkeypatch, tmp_path)
     metadata = []
@@ -535,6 +560,8 @@ def test_scan_shares_reference_and_single_measurements_start_new_sessions(monkey
     singles = tmp_path/'single_measurements'/'debug'
     single_meta = metadata[2:]
     assert not list(singles.glob('*_capture_log.json'))
+    assert [entry['reference_file'] for entry in single_meta] == [
+        'references/001/001.npz', 'references/002/001.npz']
     assert len(single_meta) == 2
     assert len(list(singles.rglob('*.npz'))) == 2
     assert single_meta[0]['reference_session_id'] != single_meta[1]['reference_session_id']

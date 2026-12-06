@@ -659,7 +659,7 @@ class LiveCapturePane(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 0, 12, 12)
+        root.setContentsMargins(6, 0, 0, 12)
         root.setSpacing(10)
         self.setStyleSheet("background-color: #ffffff;")
         

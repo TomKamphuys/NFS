@@ -34,6 +34,9 @@ wasapi_exclusive = False
 sweep_dur_s = 0.25
 sweep_level_dbfs = -10
 num_sweeps = 1
+# Compare the spatial model with the same raw samples and digital-only DSP.
+retry_check_loopback_reference = False
+loopback_correction = False
 pre_sil_ms = 50
 post_sil_ms = 50
 mic_tail_taper_ms = 10

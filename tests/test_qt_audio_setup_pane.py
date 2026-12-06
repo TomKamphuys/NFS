@@ -30,7 +30,7 @@ def test_detector_gui_auto_applies_and_reloads_saved_selection(tmp_path, monkeyp
                            in_dev_name='', out_dev_name='',
                            in_dev_hostapi='ASIO', out_dev_hostapi='ASIO')
     for detector in DEFAULT_DETECTORS:
-        config.remove_option('sweep', detector.enabled_key)
+        config.remove_option('audio', detector.enabled_key)
     obsolete_keys = {
         'retry_check_loopback_silence', 'retry_check_mic_silence',
         'retry_check_psr', 'retry_check_thd', 'retry_check_stream_health',
@@ -52,7 +52,12 @@ def test_detector_gui_auto_applies_and_reloads_saved_selection(tmp_path, monkeyp
     pane = AudioSetupPane(backend, str(config_file))
     try:
         backend.load.reset_mock()
-        assert pane.detector_groups["Experimental reference detector"].parentWidget().title() == "Advanced audio settings"
+        error_controls = pane.detector_controls["retry_check_loopback_reference"].parentWidget()
+        assert error_controls.objectName() == "CaptureErrorControls"
+        assert error_controls.parentWidget() is pane.wasapi.parentWidget()
+        assert error_controls.isAncestorOf(pane.max_retries)
+        assert error_controls.isAncestorOf(pane.stop_on_capture_failure)
+        assert pane.pre_sil.parentWidget() is pane.post_sil.parentWidget()
         assert "retry_check_stream_health" not in pane.detector_controls
         assert not hasattr(pane, 'retry_psr')
         assert not hasattr(pane, 'retry_thd')
@@ -69,7 +74,7 @@ def test_detector_gui_auto_applies_and_reloads_saved_selection(tmp_path, monkeyp
         saved = configparser.ConfigParser()
         saved.read(config_file)
         assert obsolete_keys.isdisjoint(saved.options('sweep'))
-        assert saved.getboolean('sweep', 'retry_check_loopback_reference') is False
+        assert saved.getboolean('audio', 'retry_check_loopback_reference') is False
         assert obsolete_keys.isdisjoint(loaded[-1].cap)
         pane.max_retries.setValue(6)
         pane.max_retries.editingFinished.emit()
@@ -193,7 +198,6 @@ def test_plain_audio_combos_use_content_sizing_without_custom_popup(tmp_path, mo
             pane.in_loop_channel,
             pane.out_speaker_channel,
             pane.out_ref_channel,
-            pane.naming,
         ):
             assert combo.view().parent() is not combo
             combo.showPopup()
@@ -235,7 +239,7 @@ def test_audio_pane_saves_comma_decimal_text_fields_as_dot_decimals(tmp_path, mo
         "post_sil_ms = 0.0\n"
         "mic_tail_taper_ms = 0.0\n"
         "debug_saves = False\n"
-        "h2_test_db = None\n"
+        "h2_test_db = -20.5\n"
         "h3_test_db = None\n",
         encoding="utf-8",
     )
@@ -252,8 +256,8 @@ def test_audio_pane_saves_comma_decimal_text_fields_as_dot_decimals(tmp_path, mo
     try:
         pane.hpf_enable.setChecked(True)
         pane.hpf.setText("600,5")
-        pane.h2.setText("-20,5")
-        pane.h3.setText("None")
+        assert not hasattr(pane, "h2")
+        assert not hasattr(pane, "h3")
         pane.save_audio_setup(notify=False)
 
         saved = config_file.read_text(encoding="utf-8")
@@ -1203,7 +1207,13 @@ def test_voltage_calibration_can_save_output_only_then_input_spl(tmp_path, monke
         assert "#831843" in pane.voltage_input_label.styleSheet()
 
         pane.level.setValue(-20.0)
-        pane.voltage_output_vrms.setValue(0.25)
+        assert pane.voltage_output_vrms._unit_label.text() == "mVrms"
+        pane.voltage_output_vrms.setValue(250)
+        next(group for group in pane.findChildren(QGroupBox) if group.title() == "Calibration").setChecked(True)
+        for _ in range(2):
+            pane.voltage_amp_gain._unit_label.click()
+            assert not pane.voltage_amp_gain.text().strip()
+        pane.voltage_amp_gain._unit_label.click()
         pane.save_output_voltage_calibration()
 
         data = project.get_system_calibration(str(config_file))
@@ -1226,6 +1236,24 @@ def test_voltage_calibration_can_save_output_only_then_input_spl(tmp_path, monke
             "791 mVrms interface output / 15.77 Vrms speaker input"
         )
         pane.level.setValue(-20.0)
+
+        next(group for group in pane.findChildren(QGroupBox) if group.title() == "Calibration").setChecked(True)
+        pane.voltage_output_vrms._unit_label.click()
+        assert pane.voltage_output_vrms.value() == 0.25
+        pane.voltage_amp_gain._unit_label.click()
+        assert pane.voltage_amp_gain.value() == pytest.approx(10 ** (26 / 20))
+        pane.voltage_amp_gain._unit_label.click()
+        pane.voltage_amp_gain.setValue(2.5)
+        pane.save_output_voltage_calibration()
+        saved = project.get_system_calibration(str(config_file))["output_voltage_calibration"]
+        assert saved["amplifier_gain_db"] == pytest.approx(20)
+        assert saved["output_vrms"] == 0.25
+        pane.sweep_level_voltage.click()
+        assert "0.25 Vrms interface output" in pane.sweep_level_voltage.text()
+        pane.sweep_level_voltage.click()
+        assert pane.sweep_level_voltage.text() == "250 mVrms interface output / 2.50 Vrms speaker input"
+        pane.voltage_amp_gain._unit_label.click()
+        pane.voltage_amp_gain.setValue(26.0)
 
         for _ in range(5):
             pane.refresh_cal_meter()

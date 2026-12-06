@@ -481,6 +481,7 @@ class MeasurementReviewPane(QWidget):
         plot_folder = self.folder
         if attempt:
             row = attempt_row(point_name(row), attempt)
+            row['filename'] = attempt.get('archived', row['filename'])
             plot_folder = self.folder/attempt['folder']
         status = row.get('status', 'incomplete')
         summary = row.get('reason') or ('No issues found.' if status == 'pass' else

@@ -695,6 +695,7 @@ class AudioCapture:
         self._sine_meter_worker = None
         self._sine_level_lock = threading.Lock()
         self._sine_level_dbfs = None
+        self.sweep_cache = None
 
     def _get_api_name(self, dev_index: int) -> str:
         """
@@ -713,9 +714,15 @@ class AudioCapture:
     def _prepare_sweep(self) -> Dict[str, Any]:
         """Build marker, settling gap and simultaneous ESS for every repeat."""
         fs = self.hw['fs']
-        # Generate the digital sweep and its inverse *once*. The same samples
-        # are reused for every repeat, so the results can be averaged.
-        s_fund, phase, inv_sweep = self.sweep_gen.generate()
+        generator = self.sweep_gen
+        if self.sweep_cache is None:
+            s_fund, phase, inv_sweep = generator.generate()
+        else:
+            key = (generator, generator.fs, generator.T, generator.f1, generator.level_dbfs)
+            if key not in self.sweep_cache:
+                self.sweep_cache.clear()
+                self.sweep_cache[key] = generator.generate()
+            s_fund, phase, inv_sweep = self.sweep_cache[key]
         s_composite = s_fund.copy()
         if self.harmonic_injector:
             # Artificial H2/H3 goes only to the speaker. It must not enter

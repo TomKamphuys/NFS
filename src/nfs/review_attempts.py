@@ -11,7 +11,9 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
-import uuid
+import tempfile
+
+from .numbered_paths import reserve_directory
 
 import numpy as np
 
@@ -38,6 +40,8 @@ def load_state(folder):
             if not isinstance(attempt.get('folder'), str):
                 raise ValueError('Invalid capture attempt directory')
             safe_path(folder, attempt['folder'])
+            if 'archived' in attempt and point_name(dict(filename=attempt['archived'])) != attempt['archived']:
+                raise ValueError('Invalid archived capture name')
     return state
 
 
@@ -96,20 +100,34 @@ def bundle_files(folder, name, excluded=False):
 
 def _copy_bundle(files, destination):
     destination = Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = destination.with_name(destination.name+'.'+uuid.uuid4().hex+'.partial')
-    staging.mkdir()
     try:
         for relative, source in files.items():
-            target = safe_path(staging, relative)
+            target = safe_path(destination, relative)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
-        staging.rename(destination)
-    finally:
-        if staging.exists():
-            if staging.is_symlink() or staging.is_junction() or staging.resolve().parent != destination.parent.resolve():
-                raise ValueError('Invalid temporary capture directory')
-            shutil.rmtree(staging)
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+
+
+def _attempt_location(folder, name, number):
+    parent = safe_path(folder, "review_attempts")
+    if (Path(folder) / "debug" / "reference.npz").is_file():
+        parent = safe_path(parent, capture_stem(name))
+        parent.mkdir(parents=True, exist_ok=True)
+        stem = capture_stem(name)
+        filename = name.replace(stem, f"{stem}_{number:03d}", 1)
+        if not filename or not capture_stem(name):
+            raise ValueError("Missing capture name")
+        if (parent / filename).exists():
+            raise ValueError(f"Archived capture already exists: {filename}")
+        return parent, filename
+    return reserve_directory(parent), name
+
+
+def _artifact_name(relative, original, archived):
+    path = Path(relative)
+    return str(path.with_name(path.name.replace(capture_stem(original), capture_stem(archived), 1)))
 
 
 def ensure_point(folder, state, row):
@@ -128,10 +146,25 @@ def ensure_point(folder, state, row):
     if name in files:
         if row.get('identity') and file_identity(files[name]) != tuple(row['identity']):
             raise ValueError(f'{name} changed since review. Re-scan first.')
-        relative = str(Path('review_attempts')/hashlib.sha256(name.encode()).hexdigest()[:20]/f'capture_0001_{uuid.uuid4().hex[:8]}')
-        destination = safe_path(folder, relative)
-        _copy_bundle(files, destination)
-        point['attempts'].append(dict(number=1, folder=relative, complete=True,
+        destination, archived = _attempt_location(folder, name, 1)
+        relative = str(destination.relative_to(Path(folder).resolve()))
+        if archived == name:
+            _copy_bundle(files, destination)
+        else:
+            created = []
+            try:
+                for artifact, source in files.items():
+                    target = safe_path(destination, _artifact_name(artifact, name, archived))
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open("xb") as output:
+                        created.append(target)
+                        with source.open("rb") as input_file:
+                            shutil.copyfileobj(input_file, output)
+            except BaseException:
+                for target in created:
+                    target.unlink(missing_ok=True)
+                raise
+        point['attempts'].append(dict(number=1, folder=relative, archived=archived, complete=True,
                                       created_utc=datetime.now(timezone.utc).isoformat(),
                                       analysis={k: v for k, v in row.items() if k not in ('noise_group', 'evidence')}))
     else:
@@ -157,14 +190,14 @@ def reserve_attempts(folder, rows):
         name = point_name(row)
         point = ensure_point(folder, state, row)
         number = max([a['number'] for a in point['attempts']] or [0])+1
-        relative = str(Path('review_attempts')/hashlib.sha256(name.encode()).hexdigest()[:20]/
-                       f'capture_{number:04d}_{uuid.uuid4().hex[:8]}')
-        attempt = dict(number=number, folder=relative, complete=False, error='Capture did not complete',
+        destination, archived = _attempt_location(folder, name, number)
+        relative = str(destination.relative_to(Path(folder).resolve()))
+        attempt = dict(number=number, folder=relative, archived=archived, complete=False, error='Capture did not complete',
                        created_utc=datetime.now(timezone.utc).isoformat())
         point['attempts'].append(attempt)
         point['viewed'] = number
         point['needs_decision'] = True
-        jobs.append(dict(filename=name, position=point['position'], number=number, folder=relative))
+        jobs.append(dict(filename=name, position=point['position'], number=number, folder=relative, archived=archived))
     save_state(folder, state)
     return jobs
 
@@ -176,10 +209,9 @@ def validate_recapture_settings(folder, rows, audio):
         if not sidecar.exists():
             continue  # Legacy/cleaned captures have no settings to validate.
         metadata = json.loads(sidecar.read_text(encoding='utf-8'))
-        for key in ('fs', 'ch_in_mic', 'ch_in_loop', 'ch_out_spkr', 'ch_out_ref'):
-            old = metadata.get('hardware_config', {})
-            if key in old and old[key] != audio.hw.get(key):
-                raise ValueError(f'Re-capture requires the original {key} setting ({old[key]}).')
+        sample_rate = metadata.get('hardware_config', {}).get('fs')
+        if sample_rate is not None and sample_rate != audio.hw.get('fs'):
+            raise ValueError(f'Re-capture requires the original sample rate ({sample_rate} Hz).')
         for key in ('sweep_dur_s', 'sweep_level_dbfs', 'num_sweeps', 'loopback_correction'):
             old = metadata.get('capture_config', {})
             if key in old and old[key] != audio.cap.get(key):
@@ -196,7 +228,7 @@ def complete_attempt(folder, job, result=None, error=None):
     state = load_state(folder)
     point = state['points'][job['filename']]
     attempt = next(a for a in point['attempts'] if a['number'] == job['number'])
-    path = safe_path(folder, job['folder'])/job['filename']
+    path = safe_path(safe_path(folder, job['folder']), job.get('archived', job['filename']))
     succeeded = not error and not (result or {}).get('error') and path.is_file()
     attempt.update(complete=succeeded, error='' if succeeded else str(error or (result or {}).get('error') or 'No IR saved'))
     attempt['finished_utc'] = datetime.now(timezone.utc).isoformat()
@@ -238,7 +270,7 @@ def _candidate_noise(row, baseline):
 def _analyse_attempt(task):
     folder, name, attempt, baseline = task
     path = safe_path(folder, attempt['folder'])
-    row = _read_ir(path/name)
+    row = _read_ir(path/attempt.get('archived', name))
     if 'response' in row:
         neighbours = sorted(baseline, key=lambda r: float(np.linalg.norm(r['xyz']-row['xyz'])))[:12]
         if len(neighbours) == 12:
@@ -325,46 +357,49 @@ def accept_capture_list(folder):
         attempt = next((a for a in point['attempts'] if a['number'] == chosen), None)
         if not point['excluded'] and (attempt is None or not attempt['complete']):
             raise ValueError(f'{name}: the chosen capture has no complete IR.')
-        if attempt and not (safe_path(folder, attempt['folder'])/name).is_file():
+        if attempt and not (safe_path(folder, attempt['folder'])/attempt.get('archived', name)).is_file():
             raise ValueError(f'{name}: archived capture is missing.')
         changes_capture = chosen != point.get('active') and not point['excluded']
         active = next((a for a in point['attempts'] if a['number'] == point.get('active')), None)
         if active:
             canonical = safe_path(folder, name+'.blacklisted' if point.get('applied_excluded') else name)
-            archived = safe_path(folder, active['folder'])/name
+            archived = safe_path(folder, active['folder'])/active.get('archived', name)
             if not canonical.is_file() or not archived.is_file() or hashlib.sha256(canonical.read_bytes()).digest() != hashlib.sha256(archived.read_bytes()).digest():
                 raise ValueError(f'{name}: active IR changed outside review. Restore the archived active capture before approval.')
         if changes_capture:
             source = safe_path(folder, attempt['folder'])
-            new_files = bundle_files(source, name)
+            archived_name = attempt.get('archived', name)
+            new_files = {_artifact_name(k, archived_name, name): v for k, v in bundle_files(source, archived_name).items()}
             old_files = bundle_files(folder, name, point.get('applied_excluded', False))
             active = next((a for a in point['attempts'] if a['number'] == point.get('active')), None)
             old_source = safe_path(folder, active['folder']) if active else None
-            # Publish capture-specific artifacts; shared references are immutable/hash named.
+            # Publish capture-specific artifacts; shared references have immutable paths.
             relative_paths = set(new_files)|set(old_files)
             for relative in sorted(relative_paths, key=lambda p: p == name):
                 if Path(relative).parts[:2] == ('debug', 'references'):
                     if relative not in new_files or safe_path(folder, relative).exists():
                         continue
-                old = old_source/relative if old_source and (old_source/relative).is_file() else None
+                old = old_source/_artifact_name(relative, name, active.get('archived', name)) if old_source else None
+                if old and not old.is_file():
+                    old = None
                 if relative in old_files and old is None:
                     raise ValueError(f'{name}: active analysis data changed outside review; restore it before approval.')
                 if relative in old_files and hashlib.sha256(old_files[relative].read_bytes()).digest() != hashlib.sha256(old.read_bytes()).digest():
                     raise ValueError(f'{name}: active analysis data changed outside review; restore it before approval.')
                 if relative == name and point.get('applied_excluded'):
                     old = None  # The canonical .wav did not exist before this transaction.
-                operations.append(dict(target=relative, source=str((source/relative).relative_to(folder)) if relative in new_files else None,
+                operations.append(dict(target=relative, source=str(new_files[relative].relative_to(folder)) if relative in new_files else None,
                                        rollback=str(old.relative_to(folder)) if old else None))
             if point.get('applied_excluded'):
                 operations.append(dict(target=name+'.blacklisted', source=None,
-                                       rollback=str((old_source/name).relative_to(folder)) if old_source else None))
+                                       rollback=str((old_source/active.get('archived', name)).relative_to(folder)) if old_source else None))
         elif point['excluded'] != point.get('applied_excluded', False):
             # Toggle the canonical IR only; every alternative remains archived.
             current = name+'.blacklisted' if point.get('applied_excluded') else name
             desired = name+'.blacklisted' if point['excluded'] else name
             active = next((a for a in point['attempts'] if a['number'] == point.get('active')), None)
             if active:
-                archived = str((Path(active['folder'])/name))
+                archived = str((Path(active['folder'])/active.get('archived', name)))
                 operations.extend([dict(target=desired, source=archived, rollback=None),
                                    dict(target=current, source=None, rollback=archived)])
         updated = deepcopy(point)
@@ -396,7 +431,8 @@ def _publish_file(folder, relative, source):
         return
     origin = safe_path(folder, source)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name+'.'+uuid.uuid4().hex+'.tmp')
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix='.tmp', delete=False) as handle:
+        temporary = Path(handle.name)
     try:
         shutil.copy2(origin, temporary)
         temporary.replace(target)

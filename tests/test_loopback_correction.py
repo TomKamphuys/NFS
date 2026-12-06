@@ -73,6 +73,125 @@ def test_marker_indices_and_room_echo_survive_correction(first):
     assert out['capture_metadata']['loopback_correction']['enabled']
 
 
+def test_measurement_set_reuses_filters_and_preserves_replay_source(monkeypatch, tmp_path):
+    import json
+    from unittest.mock import Mock
+
+    from nfs.datatypes import CylindricalPosition
+
+    engine = make_engine()
+    engine.cap['loopback_correction'] = True
+    engine.sweep_gen.T = .25
+    generate = Mock(wraps=engine.sweep_gen.generate)
+    build_correction = Mock(wraps=engine.deconv_engine._loopback_kernel)
+    monkeypatch.setattr(engine.sweep_gen, 'generate', generate)
+    monkeypatch.setattr(engine.deconv_engine, '_loopback_kernel', build_correction)
+    aligned = []
+    loopback_gain = 1.0
+
+    def acquire():
+        plan = engine._prepare_sweep()
+        mic, loop = ideal_capture(plan, delays=(80, 80, 80), acoustic_delay=25 + len(aligned))
+        capture = engine._raw_capture(plan, mic, loop * loopback_gain)
+        aligned.append(engine._align_capture(capture))
+        return capture
+
+    monkeypatch.setattr(engine, '_run_sweep', acquire)
+    (tmp_path / 'speaker_project.json').write_text('{"capture_locked": true}')
+    folder = tmp_path / 'measurement_set'
+    position = CylindricalPosition(100, 0, 0)
+    engine.set_session_directory(folder)
+    engine.begin_measurement_set()
+
+    first = engine.measure_ir(position, 'first')
+    filters = engine._measurement_filters
+    correction = filters.correction
+    inverse_fft, correction_fft = filters.inverse_spectrum, correction.spectrum
+    loopback_gain = .8
+    second = engine.measure_ir(position, 'second')
+    assert generate.call_count == build_correction.call_count == 1
+    assert filters.inverse_spectrum is inverse_fft
+    assert filters.correction is correction
+    assert correction.spectrum is correction_fft
+    assert np.argmax(np.abs(second['ir_linear'])) == np.argmax(np.abs(first['ir_linear'])) + 1
+
+    metadata = second['sweep_metadata']['loopback_correction']
+    reference = folder / 'debug' / 'reference.npz'
+    with np.load(reference, allow_pickle=False) as archive:
+        replay = DeconvolutionEngine(engine.hw['fs']).process_ir(
+            aligned[1]['rx_mic_conditioned'], archive['inverse'],
+            linear_ir_samples=second['capture_metadata']['linear_ir_samples'],
+            loop_data=archive[metadata['source_field']],
+            reference_data=np.pad(archive['loopback_sweep'],
+                                  (0, metadata['source_reference_samples'] - len(archive['loopback_sweep']))),
+            log_sweep_rate=engine.sweep_gen.log_sweep_rate,
+            inverse_origin_sample=engine.sweep_gen.inverse_origin_sample,
+            sweep_samples=len(archive['loopback_sweep']),
+            loop_valid_samples=metadata['source_valid_samples'],
+        )
+    for expected, recorded in zip(replay, (second['ir_full'], second['ir_linear'])):
+        np.testing.assert_array_equal(expected, recorded)
+    metrics = (folder / 'debug' / 'metrics.jsonl').read_text().splitlines()
+    assert [json.loads(row)['metrics']['loopback_correction']['source_field'] for row in metrics] == [
+        metadata['source_field'], metadata['source_field']]
+
+    silent_loopback = dict(aligned[1], rx_loop_aligned=np.zeros_like(aligned[1]['rx_loop_aligned']))
+    with pytest.raises(ValueError, match='missing or too weak'):
+        engine._process_capture(silent_loopback)
+
+    engine.preview_ir()
+    engine.preview_ir()
+    assert generate.call_count == build_correction.call_count == 3
+    assert filters.correction is correction
+    engine.end_measurement_set()
+    engine.measure_ir(position, save=False)
+    assert generate.call_count == build_correction.call_count == 4
+
+    engine.set_session_directory(folder)
+    engine.set_capture_output_directory(folder / 'review_attempts' / 'point')
+    engine.begin_measurement_set()
+    recapture = engine.measure_ir(position)
+    engine.end_measurement_set()
+    assert generate.call_count == build_correction.call_count == 5
+    recapture_source = recapture['sweep_metadata']['loopback_correction']['source_field']
+    assert recapture_source != metadata['source_field']
+    with np.load(reference, allow_pickle=False) as archive:
+        assert metadata['source_field'] in archive
+        assert recapture_source in archive
+    assert list(folder.rglob('*.npz')) == [reference]
+
+
+def test_rejected_first_point_does_not_supply_the_set_correction(monkeypatch):
+    from nfs.capture_detection import CaptureDetector, CaptureIssue
+    from nfs.datatypes import CylindricalPosition
+
+    engine = make_engine()
+    engine.sweep_gen.T = .25
+    engine.cap['loopback_correction'] = True
+    attempts = iter((.5, .8, 1.0))
+    decisions = iter((CaptureIssue('test_metrics', 'reject first attempt'), None, None))
+    engine.detectors = (CaptureDetector('test_metrics', 'metrics', lambda _: next(decisions),
+                                       'test_metrics', 'Metrics', ''),)
+
+    def acquire():
+        plan = engine._prepare_sweep()
+        mic, loop = ideal_capture(plan)
+        return engine._raw_capture(plan, mic, loop * next(attempts))
+
+    monkeypatch.setattr(engine, '_run_sweep', acquire)
+    engine.begin_measurement_set()
+    try:
+        position = CylindricalPosition(100, 0, 0)
+        accepted = engine.measure_ir(position, save=False)
+        next_point = engine.measure_ir(position, save=False)
+        assert accepted['retries'] == 1
+        metadata = accepted['sweep_metadata']['loopback_correction']
+        assert metadata['reference_midband_gain'] == pytest.approx(.8, abs=.01)
+        assert next_point['sweep_metadata']['loopback_correction'] == metadata
+    finally:
+        engine.end_measurement_set()
+
+
 def test_invalid_reference_does_not_silently_claim_correction():
     g=SweepGenerator(48000,.5,1,-18)
     x,_,inv=g.generate()

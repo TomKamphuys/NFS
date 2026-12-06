@@ -836,7 +836,8 @@ class SettingsDialog(QDialog):
             self.parser.write(f)
             
         from . import project
-        project.sync_rft_from_config(self.config_file)
+        from nfs.dataset import locked_project
+        project.sync_rft_from_config(self.config_file, save=not locked_project(project.get_project_dir()))
         changed = self._changed_sections()
         self.on_apply(changed)
         self.accept()

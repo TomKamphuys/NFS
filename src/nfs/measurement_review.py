@@ -18,7 +18,7 @@ PATTERN=re.compile(r'(?:.*_)?r(?P<r>-?\d+(?:p\d+)?)_ph(?P<p>-?\d+(?:p\d+)?)_z(?P
 
 
 def coordinates(name):
-    tom = re.fullmatch(r'\((-?[\d.]+),\s*(-?[\d.]+),\s*(-?[\d.]+)\)\.wav', name, re.I)
+    tom = re.fullmatch(r'\((-?[\d.]+),\s*(-?[\d.]+),\s*(-?[\d.]+)\)(?:_\d{3,})?\.wav', name, re.I)
     if tom:
         radius, phi, z = map(float, tom.groups())
         return np.array([radius*np.cos(np.radians(phi)),radius*np.sin(np.radians(phi)),z])/1000, (radius,phi,z)
@@ -219,7 +219,7 @@ def rename_reviewed(folder, rows, restore=False):
 
 
 def is_ir_name(name):
-    return name.lower().endswith('_ir.wav') or bool(re.fullmatch(r'\(-?[\d.]+,\s*-?[\d.]+,\s*-?[\d.]+\)\.wav', name, re.I))
+    return name.lower().endswith('_ir.wav') or bool(re.fullmatch(r'\(-?[\d.]+,\s*-?[\d.]+,\s*-?[\d.]+\)(?:_\d{3,})?\.wav', name, re.I))
 
 
 def _spatial_batch(task):

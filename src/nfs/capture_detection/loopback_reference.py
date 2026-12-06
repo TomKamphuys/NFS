@@ -1,4 +1,4 @@
-"""Experimental loopback reference detector, adapted from loopback_reference_poc.py.
+"""Golden loopback reference detector, adapted from loopback_reference_poc.py.
 
 The golden waveform is the sample-wise median of three single-sweep captures.
 Method v5 uses a -40 dB active-sweep RMS floor with a smooth transition into

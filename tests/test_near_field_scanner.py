@@ -239,7 +239,8 @@ def test_take_measurement_set_keeps_progress_if_callback_fails(mocks):
     assert progress["eta_seconds"] == 0
 
 
-def test_take_measurement_set_can_overwrite_existing_outputs(mocks, tmp_path):
+def test_take_measurement_set_can_overwrite_existing_outputs(mocks, tmp_path, monkeypatch):
+    monkeypatch.setattr("nfs.logging_config.get_configured_level", lambda: "INFO")
     measurement_dir = tmp_path / "measurement_set"
     measurement_dir.mkdir(parents=True)
     stale_file = measurement_dir / "stale.txt"
@@ -248,18 +249,18 @@ def test_take_measurement_set_can_overwrite_existing_outputs(mocks, tmp_path):
     mocks['motion_manager'].ready.return_value = True
     mocks['motion_manager'].total_points.return_value = 0
 
-    with patch("builtins.open", mock_open()):
-        nfs = NearFieldScanner(
-            mocks['scanner'],
-            mocks['audio'],
-            mocks['motion_manager'],
-            position_log_file=str(tmp_path / "measurement_positions.csv"),
-        )
-        nfs.set_project_directory(tmp_path)
-        nfs.take_measurement_set("Woofer", overwrite=True)
+    nfs = NearFieldScanner(
+        mocks['scanner'],
+        mocks['audio'],
+        mocks['motion_manager'],
+        position_log_file=str(tmp_path / "measurement_positions.csv"),
+    )
+    nfs.set_project_directory(tmp_path)
+    nfs.take_measurement_set("Woofer", overwrite=True)
 
     assert measurement_dir.exists()
     assert not stale_file.exists()
+    assert "Starting measurement set Woofer" in (tmp_path / "logs" / "Scanner.log").read_text()
 
 
 def test_measurement_set_stop_finishes_current_point_then_returns_safe(mocks):
