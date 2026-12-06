@@ -31,6 +31,7 @@ def window(qtbot, tmp_path, monkeypatch):
     config["grbl_streamer"]["mock_linear_speed_mm_s"] = "1000"
     config["grbl_streamer"]["mock_angular_speed_deg_s"] = "1000"
     config["audio"]["mode"] = "mock_interface"
+    config["dut_volume"].update(top_r="50", top_z="100", bot_z="-100")
     config["app"]["coord_viewer_backend"] = "matplotlib"
     config["app"]["auto_hide_left_menu"] = "False"
     config["logging"]["file"] = str(tmp_path / "scanner.log")

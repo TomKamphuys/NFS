@@ -496,13 +496,20 @@ def test_supported_sample_rates_returns_empty_when_sounddevice_is_unavailable(mo
 # INTEGRATION / MOCK
 # -----------------------------------------------------------------------------
 
-def test_integration_with_mock_audio(tmp_path):
+@pytest.mark.parametrize('device_settings', ['configured', 'blank', 'missing'])
+@patch('nfs.audio_process.get_audio_process')
+def test_integration_with_mock_audio(mock_process, tmp_path, device_settings):
     config = configparser.ConfigParser()
-    config['audio'] = {
-        'mode': 'mock_interface', 'fs': '48000', 'in_dev': '0', 'out_dev': '0',
+    config['audio'] = {'mode': 'mock_interface', 'fs': '48000'}
+    hardware_settings = {
+        'in_dev': '0', 'out_dev': '0',
         'in_ch_mic': '1', 'in_ch_loop': '0', 'out_ch_spkr': '0', 'out_ch_ref': '1',
         'wasapi_exclusive': 'False'
     }
+    if device_settings == 'configured':
+        config['audio'].update(hardware_settings)
+    elif device_settings == 'blank':
+        config['audio'].update(dict.fromkeys(hardware_settings, ''))
     config['sweep'] = {
         'sweep_dur_s': '0.5', 'sweep_level_dbfs': '-10', 'num_sweeps': '1',
         'pre_sil_ms': '50', 'post_sil_ms': '50', 'mic_tail_taper_ms': '10',
@@ -519,6 +526,9 @@ def test_integration_with_mock_audio(tmp_path):
         config.write(f)
 
     audio = AudioFactory.create(str(config_path))
+    mock_process.assert_not_called()
+    assert audio.hw['ch_in_mic'] == (1 if device_settings == 'configured' else 0)
+    assert audio.hw['ch_in_loop'] == (0 if device_settings == 'configured' else 1)
     audio.set_session_directory(tmp_path)
     pos = CylindricalPosition(100, 0, 10)
     ir_path = audio.naming_convention.build_ir_path(pos, tmp_path)

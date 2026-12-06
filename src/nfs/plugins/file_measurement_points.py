@@ -17,7 +17,7 @@ class FileMeasurementPoints:
 
         The CSV is expected to contain ``r_xy_mm``, ``phi_deg`` and ``z_mm``
         columns. Points that fall inside the homing area or inside the speaker
-        stand are filtered out while loading. A missing file yields an empty set.
+        stand are filtered out while loading. A blank or missing file path yields an empty set.
 
         :param filename: Path to the CSV file holding the measurement points.
         :param homing_gap: Angular gap (degrees) around +/-180 to keep clear.
@@ -28,6 +28,9 @@ class FileMeasurementPoints:
         self._points: list[CylindricalPosition] = []
         self._current_index = 0
         self._ready = False
+
+        if not str(filename).strip():
+            return
 
         if not Path(filename).exists():
             logger.warning(f"Measurement points file not found: '{filename}'")

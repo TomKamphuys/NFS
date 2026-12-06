@@ -87,6 +87,11 @@ class AudioFactory:
             except ValueError:
                 return fallback
 
+        def channel_id(key: str, simulated_default: int) -> int:
+            if mode == 'mock_interface' and not config.get(audio_section, key, fallback='').strip():
+                return simulated_default
+            return AudioFactory._get_required_config(config, audio_section, key, int)
+
         fs = AudioFactory._get_required_config(config, audio_section, 'fs', int)
         sweep_dur_s = AudioFactory._get_required_config(config, sweep_section, 'sweep_dur_s', float)
         sweep_level_dbfs = AudioFactory._get_required_config(config, sweep_section, 'sweep_level_dbfs', float)
@@ -133,13 +138,14 @@ class AudioFactory:
         hw_config = {
             'dev_in': dev_in,
             'dev_out': dev_out,
-            'ch_in_mic': AudioFactory._get_required_config(config, audio_section, 'in_ch_mic', int),
-            'ch_in_loop': AudioFactory._get_required_config(config, audio_section, 'in_ch_loop', int),
-            'ch_out_spkr': AudioFactory._get_required_config(config, audio_section, 'out_ch_spkr', int),
-            'ch_out_ref': AudioFactory._get_required_config(config, audio_section, 'out_ch_ref', int),
+            'ch_in_mic': channel_id('in_ch_mic', 0),
+            'ch_in_loop': channel_id('in_ch_loop', 1),
+            'ch_out_spkr': channel_id('out_ch_spkr', 0),
+            'ch_out_ref': channel_id('out_ch_ref', 1),
             'fs': fs,
             'blocksize': BLOCKSIZE,
-            'wasapi_exclusive': AudioFactory._get_required_config(config, audio_section, 'wasapi_exclusive', bool),
+            'wasapi_exclusive': mode != 'mock_interface' and AudioFactory._get_required_config(
+                config, audio_section, 'wasapi_exclusive', bool),
         }
 
         naming_convention_str = config.get(sweep_section, 'naming_convention', fallback='dimitri').strip()

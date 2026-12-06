@@ -171,7 +171,8 @@ def test_full_scan_through_fast_manager_stays_out_of_interior(tmp_path):
             )
 
 
-def test_missing_file_yields_no_points():
-    points = FileMeasurementPoints('this_file_does_not_exist.csv')
+@pytest.mark.parametrize('filename', ['', '   ', 'this_file_does_not_exist.csv'])
+def test_missing_file_yields_no_points(filename):
+    points = FileMeasurementPoints(filename)
     assert points.total_points() == 0
     assert points.ready() is True

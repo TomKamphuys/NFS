@@ -22,6 +22,37 @@ def _app():
     return QApplication.instance() or QApplication([])
 
 
+@pytest.mark.parametrize('mode', ['mock', 'mock_interface'])
+def test_mock_audio_pane_saves_without_devices(tmp_path, monkeypatch, mode):
+    _app()
+    config = configparser.ConfigParser()
+    config.read(Path(__file__).resolve().parents[1] / 'config_default.ini')
+    hardware_keys = ('in_dev', 'out_dev', 'in_ch_mic', 'in_ch_loop', 'out_ch_spkr', 'out_ch_ref')
+    config['audio'].update(dict.fromkeys(hardware_keys, ''))
+    config['audio']['mode'] = mode
+    config_file = tmp_path / 'config.ini'
+    with config_file.open('w') as handle:
+        config.write(handle)
+    backend = Mock()
+    backend.get_audio_devices.return_value = {}
+    backend.get_audio_sample_rates.return_value = []
+    backend.load.side_effect = lambda: AudioFactory.create(str(config_file))
+    monkeypatch.setattr(project, 'update_audio_setup', Mock())
+    pane = AudioSetupPane(backend, str(config_file))
+    try:
+        pane.sweep_dur.setValue(2.0)
+        pane.apply_audio_setup_now()
+
+        config.read(config_file)
+        assert config.getfloat('sweep', 'sweep_dur_s') == 2.0
+        assert all(config['audio'][key] == '' for key in hardware_keys)
+        backend.load.assert_called_once()
+    finally:
+        pane.auto_apply_timer.stop()
+        pane.cal_timer.stop()
+        pane.deleteLater()
+
+
 def test_detector_gui_auto_applies_and_reloads_saved_selection(tmp_path, monkeypatch):
     _app()
     config = configparser.ConfigParser()
@@ -130,7 +161,6 @@ def test_plain_audio_combos_use_content_sizing_without_custom_popup(tmp_path, mo
         "in_ch_loop = 1\n"
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
-        "fs = 48000\n"
         "wasapi_exclusive = False\n"
         "in_dev_hostapi = ASIO\n"
         "out_dev_hostapi = ASIO\n"
@@ -187,7 +217,8 @@ def test_plain_audio_combos_use_content_sizing_without_custom_popup(tmp_path, mo
             assert combo.width() >= combo.sizeHint().width()
             assert combo.width() < pane.width()
 
-        fs_text = "48000 (recommended)"
+        fs_text = "96000 (recommended)"
+        assert pane.fs.itemText(0) == fs_text
         assert pane.fs.currentText() == fs_text
         assert pane.fs.width() >= pane.fs.fontMetrics().horizontalAdvance(fs_text) + 24
 
@@ -604,7 +635,8 @@ def test_audio_pane_resets_channels_to_first_then_second_on_api_change(tmp_path,
         pane.deleteLater()
 
 
-def test_audio_pane_prefers_48khz_when_api_changes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rates, expected", [([48000, 96000], 96000), ([48000], 48000)])
+def test_audio_pane_prefers_96khz_when_api_changes(tmp_path, rates, expected):
     _app()
     config_file = tmp_path / "config.ini"
     config_file.write_text(
@@ -613,7 +645,7 @@ def test_audio_pane_prefers_48khz_when_api_changes(tmp_path, monkeypatch):
         "in_ch_loop = 1\n"
         "out_ch_spkr = 0\n"
         "out_ch_ref = 1\n"
-        "fs = 96000\n"
+        "fs = 48000\n"
         "wasapi_exclusive = False\n"
         "in_dev_name = Direct Device\n"
         "in_dev_hostapi = Windows DirectSound\n"
@@ -658,12 +690,13 @@ def test_audio_pane_prefers_48khz_when_api_changes(tmp_path, monkeypatch):
 
     pane = AudioSetupPane(backend, str(config_file))
     try:
-        assert pane.fs.currentData() == 96000
+        assert pane.fs.currentData() == 48000
 
+        backend.get_audio_sample_rates.return_value = rates
         pane._set_combo_data(pane.api_select, "ASIO")
         pane.refresh_devices_for_api()
 
-        assert pane.fs.currentData() == 48000
+        assert pane.fs.currentData() == expected
     finally:
         pane.auto_apply_timer.stop()
         pane.cal_timer.stop()

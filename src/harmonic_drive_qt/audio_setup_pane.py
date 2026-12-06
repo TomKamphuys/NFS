@@ -11,6 +11,7 @@ from typing import Any
 
 from . import project
 from .config_support import (
+    PREFERRED_SAMPLE_RATE,
     _channel_options,
     _device_options,
     _parse_bool,
@@ -48,7 +49,6 @@ from .qt_compat import (
 )
 
 
-PREFERRED_SAMPLE_RATE = 48000
 DEFAULT_PROTECTION_HPF_HZ = "500.0"
 SELECT_API_PROMPT = "Select an API"
 SELECT_DEVICE_PROMPT = "Select a device"
@@ -332,7 +332,7 @@ class AudioSetupPane(QWidget):
         self.sweep_level_voltage.setVisible(False)
         self.fs = QComboBox()
         self.fs.setProperty("fitToContents", True)
-        self._populate_sample_rates(_int_value(parser, "audio", "fs", 48000))
+        self._populate_sample_rates(_int_value(parser, "audio", "fs", PREFERRED_SAMPLE_RATE))
         top_settings_row.addWidget(self._output_level_field())
         top_settings_row.addWidget(self._labeled_with_unit("FS", self.fs, "Hz"))
         top_settings_row.addStretch(1)
@@ -1135,25 +1135,17 @@ class AudioSetupPane(QWidget):
         return str(info.get("name", "")), str(info.get("hostapi", ""))
 
     def save_audio_setup(self, notify: bool = False, reload_backend: bool = True) -> None:
-        if (
-            self.api_select.currentIndex() < 0
-            or self.selected_device_id("in") is None
-            or self.selected_device_id("out") is None
-        ):
-            return
-        in_name, in_api = self._device_metadata("in")
-        out_name, out_api = self._device_metadata("out")
+        devices_selected = (
+            self.api_select.currentIndex() >= 0
+            and self.selected_device_id("in") is not None
+            and self.selected_device_id("out") is not None
+        )
+        if not devices_selected:
+            mode = _value(_read_config(self.config_file), "audio", "mode", "hardware").lower()
+            if mode not in ("mock", "mock_interface"):
+                return
         values = {
-            ("audio", "in_ch_mic"): self._combo_data(self.in_mic_channel),
-            ("audio", "in_ch_loop"): self._combo_data(self.in_loop_channel),
-            ("audio", "out_ch_spkr"): self._combo_data(self.out_speaker_channel),
-            ("audio", "out_ch_ref"): self._combo_data(self.out_ref_channel),
-            ("audio", "in_dev_name"): in_name,
-            ("audio", "in_dev_hostapi"): in_api,
-            ("audio", "out_dev_name"): out_name,
-            ("audio", "out_dev_hostapi"): out_api,
             ("audio", "fs"): self._combo_data(self.fs),
-            ("audio", "wasapi_exclusive"): self.wasapi.isChecked(),
             ("sweep", "sweep_start_hz"): self.sweep_start.currentData(),
             ("sweep", "sweep_dur_s"): self.sweep_dur.value(),
             ("sweep", "sweep_level_dbfs"): self.level.value(),
@@ -1173,13 +1165,28 @@ class AudioSetupPane(QWidget):
             **{("audio", key): control.isChecked()
                for key, control in self.detector_controls.items()},
         }
+        if devices_selected:
+            in_name, in_api = self._device_metadata("in")
+            out_name, out_api = self._device_metadata("out")
+            values.update({
+                ("audio", "in_ch_mic"): self._combo_data(self.in_mic_channel),
+                ("audio", "in_ch_loop"): self._combo_data(self.in_loop_channel),
+                ("audio", "out_ch_spkr"): self._combo_data(self.out_speaker_channel),
+                ("audio", "out_ch_ref"): self._combo_data(self.out_ref_channel),
+                ("audio", "in_dev_name"): in_name,
+                ("audio", "in_dev_hostapi"): in_api,
+                ("audio", "out_dev_name"): out_name,
+                ("audio", "out_dev_hostapi"): out_api,
+                ("audio", "wasapi_exclusive"): self.wasapi.isChecked(),
+            })
         try:
             save_config_values(
                 self.config_file,
                 values,
                 self.backend.load if reload_backend else None,
             )
-            self._require_explicit_device_selection = False
+            if devices_selected:
+                self._require_explicit_device_selection = False
             fresh = _read_config(self.config_file)
             project.update_audio_setup(_section_dict(fresh, "audio"), _section_dict(fresh, "sweep"))
             self.saved.emit()

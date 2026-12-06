@@ -1,6 +1,15 @@
 --------
 06/12/26
 --------
+Config Fix:
+
+- The app can start with a blank measurement points filename. 
+
+- `mock_interface` runs simulated sweeps with blank device and channel IDs.
+
+--------
+06/12/26
+--------
 Grid gen improvement:
 
 - Grid generation now uses balanced angular coverage to distribute measurement

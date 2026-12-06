@@ -13,6 +13,8 @@ from loguru import logger
 from nfs.capture_detection import DEFAULT_DETECTORS
 from nfs.dataset import CAPTURE_ERROR_KEYS
 
+PREFERRED_SAMPLE_RATE = 96000
+
 # ---------------------------------------------------------------------------
 # Schema
 # ---------------------------------------------------------------------------
@@ -318,8 +320,8 @@ def _channel_options(catalog: dict, dev_id, capability: str) -> List[int]:
 
 def _sample_rate_options(rates: List[int]) -> Dict[int, str]:
     return {
-        rate: f"{rate} (recommended)" if rate == 48000 else str(rate)
-        for rate in rates
+        rate: f"{rate} (recommended)" if rate == PREFERRED_SAMPLE_RATE else str(rate)
+        for rate in sorted(rates, key=lambda rate: rate != PREFERRED_SAMPLE_RATE)
     }
 
 
