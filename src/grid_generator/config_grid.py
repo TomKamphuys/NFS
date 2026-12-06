@@ -9,6 +9,7 @@ User settings for the capture scripts that generate measruemtn grids, drive robo
 OUTPUT_GRID_GEN         = "jan_cylinder_test.csv" # Default "measurment_grid.csv"
 cyl_radius_mm           = 200.0    # Cylinder internal radius (mm)
 cyl_height_mm           = 500.0    # Cylinder internal height (mm)
+optimizer_enabled       = True    # Run pairwise depth exchanges before saving the grid
 num_points              = 1000     # Total points for the generated grid
 
 # Keep Out areas. 
@@ -18,8 +19,6 @@ bottom_cutoff_mm  = 30   # Remove bottom‐cap points from center (mm) for suppo
 
 # --- Wall Thickness ("Magnetic Pull") ---
 wall_thickness_mm  = 50.0   # The maximum distance points can be pulled outwards
-P_side = 0.5 # Magntic pull bias on cylinder sides
-P_caps = 0.8 # Magntic pull bias on cylinder caps
 
 # --- Azimuthal Weighting (for non-uniform density on cylinder walls) ---
 azimuth_density_ratio     = 1.0     # Front-to-back point density ratio. 1.0 = uniform. 5.0 = front is 5x denser than back. 
@@ -39,11 +38,8 @@ top_crit_pos              = None
 bot_crit_pos              = None
 
 
-generate_reverse_spiral = True    # Make second (reverse) spiral
-z_rotation_deg          = 90   # Rotate second spiral around Z (deg)
-flip_poles              = False   # Flip Z sign of second spiral
 z_midpoint_zero         = False   # True = Z axis centred at 0 mm (equal negative and positive values). False = Z axis all positive like physical robot axis.
-cap_fraction            = None    # Fraction of points on both end‐caps combined. None = Auto (end cap to side wall area based). 0-1 = Manually enter a fraction.
+cap_fraction            = None    # Fraction of points on both end‐caps combined. None = Auto (balanced angular coverage). 0-1 = Manually enter a fraction.
 
 """ Path Planner """
 # ───────────────────────────────────────────────

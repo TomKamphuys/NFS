@@ -17,6 +17,7 @@ from grid_generator.grid_gen import (
     calculate_geometry_from_cylindrical_waypoints,
     generate_measurement_grid,
 )
+from grid_generator.grid_optimizer import optimize_grid
 from grid_generator.path_plan import plan_path
 
 from .backend import BackendManager, Worker
@@ -96,6 +97,7 @@ class DiagramLabel(QLabel):
 
 
 class GridGeneratorPane(QWidget):
+    generation_progress = Signal(str)
     grid_saved = Signal(str, dict)
     generated = Signal(object, str)
 
@@ -113,7 +115,6 @@ class GridGeneratorPane(QWidget):
         self.pool = QThreadPool.globalInstance()
         self.viewer_backend = self._read_viewer_backend()
         self.current_viewer_input = None
-        self._use_manual_geometry_for_next_generation = False
         self.canvas = None
         self.viewer_widget: QWidget | None = None
         self.viewer_layout: QVBoxLayout | None = None
@@ -123,6 +124,7 @@ class GridGeneratorPane(QWidget):
         self.viewer_more_popup: QFrame | None = None
         self.generated.connect(self._load_dataframe_on_ui)
         self._build_ui()
+        self.generation_progress.connect(self.status_label.setText)
         if self._pyvista_error is not None:
             QTimer.singleShot(0, self._show_pyvista_fallback_message)
         self._load_existing_project_grid()
@@ -202,6 +204,7 @@ class GridGeneratorPane(QWidget):
         gen_layout.addWidget(advanced_settings)
 
         generate = QPushButton("GENERATE & PLAN PATH")
+        self.generate_button = generate
         primary_button(generate)
         generate.setMinimumHeight(38)
         generate.clicked.connect(self.generate_and_plan)
@@ -676,27 +679,20 @@ class GridGeneratorPane(QWidget):
         grid_vars = project.get_project_data().get("grid_vars", {})
         grid_vars = grid_vars if isinstance(grid_vars, dict) else {}
         self.num_points = self._spin(self._gv_float(grid_vars, "num_points", 1000), 1, 100000, "", decimals=0)
-        self.az_density = self._spin(self._gv_float(grid_vars, "azimuth_density_ratio", 1.0), 0.05, 20.0, "", decimals=2)
+        self.az_density = self._spin(self._gv_float(grid_vars, "azimuth_density_ratio", 1.0), 1.0, 20.0, "", decimals=2)
         self.cyl_radius = self._spin(self._gv_float(grid_vars, "cyl_radius_mm", 200.0), 1, 5000, " mm")
         self.cyl_height = self._spin(self._gv_float(grid_vars, "cyl_height_mm", 500.0), 1, 5000, " mm")
-        self.phi_min = self._spin(self._gv_float(grid_vars, "phi_min_deg", -170.0), -360, 360, " deg")
-        self.phi_max = self._spin(self._gv_float(grid_vars, "phi_max_deg", 170.0), -360, 360, " deg")
+        self.phi_min = self._spin(self._gv_float(grid_vars, "phi_min_deg", -170.0), -180, 180, " deg")
+        self.phi_max = self._spin(self._gv_float(grid_vars, "phi_max_deg", 170.0), -180, 180, " deg")
         self.bottom_cutoff = self._spin(self._gv_float(grid_vars, "bottom_cutoff_mm", 30.0), 0, 1000, " mm")
         self.delta_theta = self._spin(self._gv_float(grid_vars, "delta_theta_deg", 7.5), 0.1, 90, " deg")
         self.wall_thickness = self._spin(self._gv_float(grid_vars, "wall_thickness_mm", 50.0), 0, 1000, " mm")
-        self.cap_fraction = QLineEdit(str(grid_vars.get("cap_fraction") or "Auto"))
+        self.cap_fraction = QLineEdit(self._auto_text(grid_vars.get("cap_fraction")))
         self._normalize_decimal_editor(self.cap_fraction)
-        self.p_side = self._spin(self._gv_float(grid_vars, "P_side", 0.5), 0.01, 5.0, "", decimals=2)
-        self.p_caps = self._spin(self._gv_float(grid_vars, "P_caps", 0.8), 0.01, 5.0, "", decimals=2)
         self.cap_tol = QLineEdit(self._auto_text(grid_vars.get("cap_tol_mm")))
         self._normalize_decimal_editor(self.cap_tol)
         self.az_weight = self._spin(self._gv_float(grid_vars, "azimuth_weight_center_deg", 0.0), -180, 180, " deg")
-        self.z_rotation = self._spin(self._gv_float(grid_vars, "z_rotation_deg", 90.0), -360, 360, " deg")
-        self.reverse_spiral = QCheckBox("Generate reverse spiral")
-        self.reverse_spiral.setChecked(self._gv_bool(grid_vars, "generate_reverse_spiral", True))
-        self.flip_poles = QCheckBox("Flip poles")
         self.z_midpoint_zero = QCheckBox("Z midpoint = 0")
-        self.flip_poles.setChecked(self._gv_bool(grid_vars, "flip_poles", False))
         self.z_midpoint_zero.setChecked(self._gv_bool(grid_vars, "z_midpoint_zero", False))
         self.snake_start = QComboBox()
         light_combo(self.snake_start)
@@ -709,9 +705,8 @@ class GridGeneratorPane(QWidget):
             ("Phi Min", self.phi_min), ("Phi Max", self.phi_max),
             ("Bottom Cutoff", self.bottom_cutoff), ("Delta Theta", self.delta_theta),
             ("Wall Thickness", self.wall_thickness), ("Cap Fraction", self.cap_fraction),
-            ("P Side", self.p_side), ("P Caps", self.p_caps),
             ("Cap Tol (mm)", self.cap_tol), ("Az Weight Center", self.az_weight),
-            ("Z Rotation", self.z_rotation), ("Side Snake Start", self.snake_start),
+            ("Side Snake Start", self.snake_start),
         ]
         
         grid.addWidget(self._build_waypoint_row("Top Waypoint:", "top", "waypoint_top.png"), 0, 0, 1, 4)
@@ -721,14 +716,29 @@ class GridGeneratorPane(QWidget):
             col = index % 4
             grid.addWidget(self._settings_field(label, widget), row, col)
 
-        toggle_row = QHBoxLayout()
-        toggle_row.setContentsMargins(0, 4, 0, 0)
-        toggle_row.setSpacing(18)
-        for checkbox in (self.reverse_spiral, self.flip_poles, self.z_midpoint_zero):
-            checkbox.setStyleSheet(toggle_style() + "QCheckBox { font-weight: 700; }")
-            toggle_row.addWidget(checkbox)
-        toggle_row.addStretch(1)
-        grid.addLayout(toggle_row, 6, 0, 1, 4)
+        self.z_midpoint_zero.setStyleSheet(toggle_style())
+        grid.addWidget(self.z_midpoint_zero, 5, 0)
+        self.optimizer_enabled = QCheckBox("Run pairwise optimization")
+        self.optimizer_enabled.setChecked(self._gv_bool(grid_vars, "optimizer_enabled", True))
+        grid.addWidget(self.optimizer_enabled, 6, 0, 1, 4)
+        self.optimizer_level = QComboBox()
+        light_combo(self.optimizer_level)
+        self.optimizer_level.addItems(["Low", "Medium", "High"])
+        level = str(grid_vars.get("optimizer_level", "medium")).title()
+        self.optimizer_level.setCurrentText(level if level in ("Low", "Medium", "High") else "Medium")
+        self.optimizer_frequency = self._spin(
+            self._gv_float(grid_vars, "optimizer_frequencies_per_octave", 12), 1, 24, "", decimals=0
+        )
+        self.optimizer_orders = QLineEdit(str(grid_vars.get("optimizer_orders") or "6"))
+        for col, (label, control) in enumerate((
+            ("Optimizer level", self.optimizer_level),
+            ("Frequencies per octave", self.optimizer_frequency),
+            ("Harmonic orders (comma separated)", self.optimizer_orders),
+        )):
+            field = self._settings_field(label, control)
+            grid.addWidget(field, 7, col)
+            field.setEnabled(self.optimizer_enabled.isChecked())
+            self.optimizer_enabled.toggled.connect(field.setEnabled)
         for col in range(4):
             grid.setColumnStretch(col, 1)
         
@@ -1032,12 +1042,60 @@ class GridGeneratorPane(QWidget):
         geometry_mode = self._generation_geometry_mode()
         if geometry_mode is None:
             return
-        self._use_manual_geometry_for_next_generation = geometry_mode == "manual"
+        from nfs.dataset import locked_project
+        if locked_project(project.get_project_dir()):
+            QMessageBox.warning(self, "Locked measurement project", "Save the settings as a new project before generating a grid.")
+            return
+        optimizer = None
+        if self.optimizer_enabled.isChecked():
+            try:
+                orders = tuple(int(n.strip()) for n in self.optimizer_orders.text().split(","))
+                if min(orders) < 0 or len(set(orders)) != len(orders):
+                    raise ValueError
+            except ValueError:
+                QMessageBox.warning(self, "Optimizer settings", "Enter unique nonnegative harmonic orders separated by commas.")
+                return
+            minimum = 2 * (max(orders) + 1) ** 2
+            if self.num_points.value() < minimum:
+                QMessageBox.warning(self, "Optimizer settings", f"These orders need at least {minimum} points. Lower the order or turn off optimization.")
+                return
+            optimizer = dict(orders=orders, frequencies_per_octave=int(self.optimizer_frequency.value()),
+                             proposals={"Low": 500, "Medium": 1000, "High": 2000}[self.optimizer_level.currentText()])
+        top = self._waypoint("top") if geometry_mode == "waypoints" else None
+        bottom = self._waypoint("bottom") if geometry_mode == "waypoints" else None
+        geometry = calculate_geometry_from_cylindrical_waypoints(top, bottom) if top is not None else None
+        output_path = self._output_path()
+        grid_vars = self._grid_vars(output_path.name, geometry)
+        try:
+            cap_tol = self._optional_float(self.cap_tol.text())
+            cap_fraction = self._optional_float(self.cap_fraction.text())
+        except ValueError:
+            QMessageBox.warning(self, "Grid settings", "Enter a number or Auto for cap fraction and cap tolerance.")
+            return
+        settings = {key: grid_vars[key] for key in (
+            "cyl_radius_mm", "cyl_height_mm", "bottom_cutoff_mm", "num_points",
+            "wall_thickness_mm", "z_midpoint_zero", "phi_min_deg", "phi_max_deg",
+            "azimuth_density_ratio", "azimuth_weight_center_deg",
+        )}
+        settings.update(cap_fraction=cap_fraction,
+                        top_crit_pos=top, bot_crit_pos=bottom)
+        worker = Worker(
+            self._generate_and_plan_blocking, output_path, grid_vars, optimizer, settings,
+            self.wall_thickness.value() + 1 if cap_tol is None else cap_tol, project.get_project_dir(),
+        )
+        self.generate_button.setEnabled(False)
         self.status_label.setText("Generating grid...")
-        worker = Worker(self._generate_and_plan_blocking)
-        worker.signals.failed.connect(lambda message: QMessageBox.warning(self, "Grid Generation Error", message))
-        worker.signals.finished.connect(lambda: self.status_label.setText("Generation finished"))
+        worker.signals.failed.connect(self._generation_failed)
+        worker.signals.finished.connect(self._generation_finished)
         self.pool.start(worker)
+
+    def _generation_failed(self, message):
+        self.generate_button.setEnabled(True)
+        self.status_label.setText("Grid generation failed")
+        QMessageBox.warning(self, "Grid Generation Error", message)
+
+    def _generation_finished(self):
+        self.generate_button.setEnabled(True)
 
     def _generation_geometry_mode(self) -> str | None:
         top = self._waypoint("top")
@@ -1092,59 +1150,28 @@ class GridGeneratorPane(QWidget):
             return False
         return bool(spin.cleanText().strip())
 
-    def _generate_and_plan_blocking(self) -> None:
-        use_manual_geometry = self._use_manual_geometry_for_next_generation
-        top = None if use_manual_geometry else self._waypoint("top")
-        bottom = None if use_manual_geometry else self._waypoint("bottom")
-        effective_geometry = None
-        if top is not None and bottom is not None:
-            effective_geometry = calculate_geometry_from_cylindrical_waypoints(top, bottom)
-        tweeter = self._waypoint("tweeter")
-        cap_tol = self._optional_float(self.cap_tol.text())
-        if cap_tol is None:
-            cap_tol = self.wall_thickness.value() + 1.0
-
-        generated = generate_measurement_grid(
-            cyl_radius_mm=self.cyl_radius.value(),
-            cyl_height_mm=self.cyl_height.value(),
-            num_points=int(self.num_points.value()),
-            wall_thickness_mm=self.wall_thickness.value(),
-            bottom_cutoff_mm=self.bottom_cutoff.value(),
-            cap_fraction=self._optional_float(self.cap_fraction.text()),
-            P_side=self.p_side.value(),
-            P_caps=self.p_caps.value(),
-            generate_reverse_spiral=self.reverse_spiral.isChecked(),
-            z_rotation_deg=self.z_rotation.value(),
-            flip_poles=self.flip_poles.isChecked(),
-            z_midpoint_zero=self.z_midpoint_zero.isChecked(),
-            phi_min_deg=self.phi_min.value(),
-            phi_max_deg=self.phi_max.value(),
-            azimuth_density_ratio=self.az_density.value(),
-            azimuth_weight_center_deg=self.az_weight.value(),
-            tweeter_pos=tweeter,
-            additional_positions=self._additional_positions(),
-            ref_origin_pos=self._waypoint("ref_origin"),
-            baffle_bot_l_pos=self._waypoint("baffle_bot_l"),
-            baffle_top_l_pos=self._waypoint("baffle_top_l"),
-            baffle_top_r_pos=self._waypoint("baffle_top_r"),
-            top_crit_pos=top,
-            bot_crit_pos=bottom,
-        )
-        output_path = self._output_path()
+    def _generate_and_plan_blocking(self, output_path, grid_vars, optimizer, settings, cap_tol, project_dir):
         from nfs.dataset import locked_project
-        if locked_project(project.get_project_dir()):
-            QMessageBox.warning(self, "Locked measurement project", "Save the settings as a new project before generating a grid.")
-            return
+
+        generated = generate_measurement_grid(**settings)
+        if optimizer is not None:
+            def progress(event):
+                if event["stage"] in ("initializing", "optimizing"):
+                    self.generation_progress.emit(
+                        f"{event['stage'].capitalize()} grid... {event['completed']}/{event['total']}"
+                    )
+            generated, _ = optimize_grid(generated, **optimizer, progress=None, progress_callback=progress)
+        if project.get_project_dir() != project_dir or locked_project(project_dir):
+            raise RuntimeError("The project changed or became locked during grid generation.")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         planned = plan_path(
             generated,
             cap_tol_mm=cap_tol,
             output_path=str(output_path),
-            delta_theta_deg=self.delta_theta.value(),
-            side_snake_start=self.snake_start.currentText(),
+            delta_theta_deg=grid_vars["delta_theta_deg"],
+            side_snake_start=grid_vars["side_snake_start"],
             show_replay=False,
         )
-        grid_vars = self._grid_vars(output_path.name, effective_geometry)
         project.update_grid_vars(grid_vars)
         project.apply_to_config(self.config_file)
         project.save_project()
@@ -1158,6 +1185,12 @@ class GridGeneratorPane(QWidget):
 
         effective_geometry = effective_geometry or {}
         return {
+            "grid_constructor": "balanced",
+            "seed": 42,
+            "optimizer_enabled": self.optimizer_enabled.isChecked(),
+            "optimizer_level": self.optimizer_level.currentText().lower(),
+            "optimizer_frequencies_per_octave": int(self.optimizer_frequency.value()),
+            "optimizer_orders": self.optimizer_orders.text().strip(),
             "output_filename": filename,
             "top_r": wp_value("top", 0),
             "top_phi": wp_value("top", 1),
@@ -1199,13 +1232,8 @@ class GridGeneratorPane(QWidget):
             "delta_theta_deg": self.delta_theta.value(),
             "wall_thickness_mm": self.wall_thickness.value(),
             "cap_fraction": self.cap_fraction.text(),
-            "P_side": self.p_side.value(),
-            "P_caps": self.p_caps.value(),
             "cap_tol_mm": self.cap_tol.text(),
             "azimuth_weight_center_deg": self.az_weight.value(),
-            "z_rotation_deg": self.z_rotation.value(),
-            "generate_reverse_spiral": self.reverse_spiral.isChecked(),
-            "flip_poles": self.flip_poles.isChecked(),
             "z_midpoint_zero": self.z_midpoint_zero.isChecked(),
             "side_snake_start": self.snake_start.currentText(),
             "user_positions": [

@@ -298,3 +298,30 @@ def test_viewer_toolbar_wraps_and_scrubber_shrinks(qtbot, tmp_path):
         pane.close()
         pane.sync_timer.stop()
         pane.shutdown()
+
+
+def test_generate_and_plan_saves_optimized_grid(tmp_path, monkeypatch, qtbot):
+    config_file = tmp_path / "config.ini"
+    _write_config(config_file)
+    project.set_project_dir(tmp_path / "optimized", str(config_file))
+    pane = GridGeneratorPane(Mock(), str(config_file))
+    qtbot.addWidget(pane)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+    try:
+        pane.num_points.setValue(100)
+        pane.optimizer_orders.setText("1")
+        pane.optimizer_level.setCurrentText("Low")
+        pane.optimizer_frequency.setValue(1)
+        with qtbot.waitSignal(pane.generated, timeout=30000) as result:
+            pane.generate_button.click()
+        planned, filename = result.args
+        assert len(planned) == 100
+        assert list(planned.columns) == ["r_xy_mm", "phi_deg", "z_mm"]
+        from pathlib import Path
+        assert Path(filename).is_file()
+        saved = project.get_project_data()["grid_vars"]
+        assert saved["grid_constructor"] == "balanced"
+        assert saved["optimizer_enabled"] is True
+        assert saved["optimizer_level"] == "low"
+    finally:
+        pane.shutdown()

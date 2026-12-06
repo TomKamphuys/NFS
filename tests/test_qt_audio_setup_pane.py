@@ -173,7 +173,9 @@ def test_plain_audio_combos_use_content_sizing_without_custom_popup(tmp_path, mo
 
     pane = AudioSetupPane(backend, str(config_file))
     try:
-        for combo in (pane.api_select, pane.fs):
+        assert pane.sweep_start.styleSheet() == pane.api_select.styleSheet()
+        assert pane.sweep_start.currentData() == 10
+        for combo in (pane.api_select, pane.fs, pane.sweep_start):
             style = combo.styleSheet()
             assert "border: 1px solid #bfc8d4" in style
             assert "border-radius: 4px" in style
@@ -192,6 +194,7 @@ def test_plain_audio_combos_use_content_sizing_without_custom_popup(tmp_path, mo
         for combo in (
             pane.api_select,
             pane.fs,
+            pane.sweep_start,
             pane.in_device,
             pane.out_device,
             pane.in_mic_channel,

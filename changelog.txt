@@ -1,7 +1,19 @@
 --------
+06/12/26
+--------
+Grid gen improvement:
+
+- Grid generation now uses balanced angular coverage to distribute measurement
+points around the cylinder. Before planning the scan path, a multicore pairwise
+optimizer swaps point depths within each surface to improve spherical-harmonic
+conditioning while preserving the angular distribution. Optimization defaults
+to Medium and can be adjusted or disabled in Advanced grid settings.
+
+
+--------
 05/12/26
 --------
-Unreleased
+Millivolts, project lock & more:
 
 - Advanced sweep settings let you choose 10 Hz (the default for new sweeps)
 or 1 Hz for subwoofers. Both use the selected sweep duration. Older projects

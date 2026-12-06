@@ -23,7 +23,7 @@ dependencies = [
   "pandas",
   "matplotlib>=3.9",
   "plotly",
-  "scipy",
+  "scipy>=1.16",
   "threadpoolctl>=3.6",
   "loguru",
   "grbl-streamer>=2.0.2",

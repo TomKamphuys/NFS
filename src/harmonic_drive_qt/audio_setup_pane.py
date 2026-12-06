@@ -769,9 +769,14 @@ class AudioSetupPane(QWidget):
         silence_row.addStretch(1)
         adv.addWidget(silence_fields, 0, 0)
         self.sweep_start = QComboBox()
-        self.sweep_start.addItem("1 Hz (subwoofers)", 1)
-        self.sweep_start.addItem("10 Hz (normal)", 10)
-        self.sweep_start.setCurrentIndex(self.sweep_start.findData(_int_value(parser, "sweep", "sweep_start_hz", 10)))
+        start_options = {1: "1 Hz (subwoofers)", 10: "10 Hz (normal)"}
+        start_hz = _int_value(parser, "sweep", "sweep_start_hz", 10)
+        self._set_combo_items(
+            self.sweep_start,
+            start_options,
+            start_hz if start_hz in start_options else 10,
+            fit_to_contents=True,
+        )
         start_field = QWidget()
         start_row = QHBoxLayout(start_field)
         start_row.setContentsMargins(0, 0, 0, 0)

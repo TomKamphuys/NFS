@@ -571,7 +571,7 @@ requires-dist = [
     { name = "pyvista", marker = "extra == 'native'", specifier = ">=0.48.4" },
     { name = "pyvistaqt", specifier = ">=0.11.4" },
     { name = "pyvistaqt", marker = "extra == 'native'", specifier = ">=0.11.4" },
-    { name = "scipy" },
+    { name = "scipy", specifier = ">=1.16" },
     { name = "scipy-stubs", specifier = "~=1.16.3" },
     { name = "sounddevice", specifier = ">=0.5.3" },
     { name = "soundfile", specifier = ">=0.13.1" },
