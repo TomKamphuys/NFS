@@ -8,7 +8,7 @@ pytest.importorskip("PySide6.QtWidgets")
 
 from harmonic_drive_qt import project
 from harmonic_drive_qt.grid_pane import GridGeneratorPane
-from harmonic_drive_qt.qt_compat import QApplication, QLabel, QMessageBox, QPushButton, QRect
+from harmonic_drive_qt.qt_compat import QApplication, QLabel, QMessageBox, QPushButton, QRect, Qt
 from harmonic_drive_qt.styles import app_stylesheet
 
 
@@ -36,6 +36,8 @@ def test_grid_pane_starts_with_blank_waypoints_and_no_default_grid_load(tmp_path
     config_file = tmp_path / "config.ini"
     session_dir = tmp_path / "speaker_a"
     _write_config(config_file)
+    with config_file.open("a", encoding="utf-8") as config:
+        config.write("\n[dut_volume]\ntop_r = 210.0\ntop_phi = 40.0\ntop_z = 320.0\n")
     project.set_project_dir(session_dir, str(config_file))
     (session_dir / project.get_grid_filename()).write_text("r_xy_mm,phi_deg,z_mm\n", encoding="utf-8")
     loaded_paths = []
@@ -43,7 +45,8 @@ def test_grid_pane_starts_with_blank_waypoints_and_no_default_grid_load(tmp_path
 
     pane = GridGeneratorPane(Mock(), str(config_file))
     try:
-        # All waypoints blank when no dut_volume config or saved grid vars
+        assert [field.text() for field in pane.dut_inputs["top"]] == ["", "", ""]
+        assert [field.text() for field in pane.dut_inputs["bottom"]] == ["", "", ""]
         assert [field.text() for field in pane.waypoint_inputs["top"]] == ["", "", ""]
         assert [field.text() for field in pane.waypoint_inputs["bottom"]] == ["", "", ""]
         assert [field.text() for field in pane.waypoint_inputs["tweeter"]] == ["", "", ""]
@@ -117,7 +120,7 @@ def test_grid_generation_uses_advanced_settings_when_waypoints_are_blank(tmp_pat
         pane.deleteLater()
 
 
-def test_saved_grid_geometry_uses_waypoints_over_advanced_settings(tmp_path):
+def test_saved_grid_geometry_uses_waypoints_over_advanced_settings(tmp_path, qtbot):
     _app()
     config_file = tmp_path / "config.ini"
     _write_config(config_file)
@@ -128,13 +131,19 @@ def test_saved_grid_geometry_uses_waypoints_over_advanced_settings(tmp_path):
         pane.cyl_radius.setValue(999.0)
         pane.cyl_height.setValue(888.0)
         pane.bottom_cutoff.setValue(777.0)
-        for field, value in zip(pane.waypoint_inputs["top"], (240.0, 10.0, 350.0)):
+        for field, value in zip(pane.waypoint_inputs["top"], (240.0, "", 350.0)):
             field.setText(str(value))
         for field, value in zip(pane.waypoint_inputs["bottom"], (42.0, -20.0, -50.0)):
             field.setText(str(value))
 
         geometry = pane._generation_geometry_mode()
         assert geometry == "waypoints"
+        assert pane._waypoint("top") == (240.0, 0.0, 350.0)
+        pane._add_extra_position_to_dut({"phi": 20.0})
+        extra_phi = pane.extra_position_rows[0]["phi"]
+        extra_phi.selectAll()
+        qtbot.keyClick(extra_phi, Qt.Key.Key_Backspace)
+        qtbot.keyClick(extra_phi, Qt.Key.Key_Return)
         effective = {
             "cyl_radius_mm": 240.0,
             "cyl_height_mm": 400.0,
@@ -145,6 +154,10 @@ def test_saved_grid_geometry_uses_waypoints_over_advanced_settings(tmp_path):
         assert grid_vars["cyl_radius_mm"] == 240.0
         assert grid_vars["cyl_height_mm"] == 400.0
         assert grid_vars["bottom_cutoff_mm"] == 42.0
+        assert grid_vars["wp_top_phi"] == 0.0
+        assert grid_vars["wp_bot_phi"] == -20.0
+        assert grid_vars["wp_tw_phi"] == ""
+        assert grid_vars["user_positions"][0]["phi"] == 0.0
     finally:
         pane.shutdown()
         pane.sync_timer.stop()
@@ -300,14 +313,40 @@ def test_viewer_toolbar_wraps_and_scrubber_shrinks(qtbot, tmp_path):
         pane.shutdown()
 
 
+@pytest.mark.parametrize("coordinates", [("", "", ""), ("200", "", ""), ("200", "abc", "300"), ("200", "", "inf")])
+def test_generate_and_plan_requires_tweeter_point(tmp_path, monkeypatch, qtbot, coordinates):
+    config_file = tmp_path / "config.ini"
+    _write_config(config_file)
+    project.set_project_dir(tmp_path / "missing_tweeter", str(config_file))
+    pane = GridGeneratorPane(Mock(), str(config_file))
+    qtbot.addWidget(pane)
+    pane.pool = Mock()
+    warning = Mock()
+    monkeypatch.setattr(QMessageBox, "warning", warning)
+    try:
+        for field, value in zip(pane.waypoint_inputs["tweeter"], coordinates):
+            field.setText(value)
+        pane.generate_button.click()
+        warning.assert_called_once()
+        assert "Tweeter Point" in warning.call_args.args[2]
+        pane.pool.start.assert_not_called()
+    finally:
+        pane.shutdown()
+
+
 def test_generate_and_plan_saves_optimized_grid(tmp_path, monkeypatch, qtbot):
     config_file = tmp_path / "config.ini"
     _write_config(config_file)
     project.set_project_dir(tmp_path / "optimized", str(config_file))
     pane = GridGeneratorPane(Mock(), str(config_file))
     qtbot.addWidget(pane)
+    progress = []
+    pane.generation_progress.connect(progress.append)
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
     try:
+        tweeter_r, _, tweeter_z = pane.waypoint_inputs["tweeter"]
+        tweeter_r.setText("150")
+        tweeter_z.setText("200")
         pane.num_points.setValue(100)
         pane.optimizer_orders.setText("1")
         pane.optimizer_level.setCurrentText("Low")
@@ -323,5 +362,9 @@ def test_generate_and_plan_saves_optimized_grid(tmp_path, monkeypatch, qtbot):
         assert saved["grid_constructor"] == "balanced"
         assert saved["optimizer_enabled"] is True
         assert saved["optimizer_level"] == "low"
+        assert saved["wp_tw_phi"] == 0.0
+        assert progress[0] == "Starting workers…"
+        assert progress[1].startswith("Initializing 0/") and progress[1].endswith(" matrices")
+        assert "Optimizing 1/500 point pairs" in progress
     finally:
         pane.shutdown()

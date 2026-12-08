@@ -20,7 +20,6 @@ CALIBRATION_SECTION = "calibration"
 DEFAULT_PROJECT_NAME = "HALS_Project"
 TEMP_PROJECT_DIR = Path(tempfile.gettempdir()) / "HALS_working_project"
 OBSOLETE_SWEEP_CONFIG_KEYS = {"retry_check_stream_health"}
-DEFAULT_CONFIG_FILENAME = "config_default.ini"
 NESTED_CALIBRATION_KEYS = {
     "output_voltage_calibration",
     "voltage_calibration",
@@ -40,11 +39,6 @@ PROJECT_CALIBRATION_KEYS = INPUT_CALIBRATION_KEYS | {
 _project_dir = TEMP_PROJECT_DIR
 _project_data: Dict[str, Any] = {}
 _callbacks: list[Callable[[], None]] = []
-
-
-def _truncate_float(value: float, decimals: int) -> float:
-    factor = 10 ** decimals
-    return math.trunc(value * factor) / factor
 
 
 def sanitize_project_name(name: str) -> str:
@@ -229,8 +223,8 @@ def save_project_to(project_folder: str | Path, project_name: str, config_file: 
         _project_data.update(settings)
 
     grid_vars = _project_data.get("grid_vars")
-    if isinstance(grid_vars, dict):
-        source_name = grid_vars.get("output_filename") or get_grid_filename()
+    source_name = grid_vars.get("output_filename") if isinstance(grid_vars, dict) else None
+    if source_name and (target_dir != _project_dir or begin_capture):
         source = _project_dir / str(source_name)
         target_name = get_grid_filename()
         target = target_dir / target_name
@@ -240,25 +234,33 @@ def save_project_to(project_folder: str | Path, project_name: str, config_file: 
 
     _project_dir = target_dir
     apply_to_config(config_file)
+    apply_system_calibration_to_project(config_file)
+    audio_record = _audio_snapshot(config_file)
     if begin_capture:
-        apply_system_calibration_to_project(config_file)
         for section, settings in capture_settings(config_file).items():
             _project_data[CAPTURE_SECTIONS[section]] = settings
-        parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
-        parser.read(config_file)
-        audio_section = parser.get("nfs", "audio", fallback="audio")
-        audio_record = dict(parser[audio_section]) if parser.has_section(audio_section) else {}
-        if parser.has_option("sweep", "sweep_level_dbfs"):
-            audio_record["sweep_level_dbfs"] = parser.getfloat("sweep", "sweep_level_dbfs")
-        audio_record.pop("max_capture_retries", None)
-        audio_record.pop("stop_on_capture_failure", None)
-        key = "retry_check_loopback_reference"
-        audio_record[key] = parser.getboolean(capture_error_section(parser, audio_section, key), key, fallback=True)
+        _project_data.pop("audio_settings", None)
         _project_data["audio_settings_used_at_time_of_capture"] = audio_record
         _project_data["capture_locked"] = True
+    else:
+        _project_data["audio_settings"] = audio_record
     _write_project(locked[0] if locked else get_project_json_path())
     _notify_project_changed()
     return target_dir
+
+
+def _audio_snapshot(config_file: str) -> Dict[str, Any]:
+    parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
+    parser.read(config_file)
+    audio_section = parser.get("nfs", "audio", fallback="audio")
+    audio_record = dict(parser[audio_section]) if parser.has_section(audio_section) else {}
+    if parser.has_option("sweep", "sweep_level_dbfs"):
+        audio_record["sweep_level_dbfs"] = parser.getfloat("sweep", "sweep_level_dbfs")
+    audio_record.pop("max_capture_retries", None)
+    audio_record.pop("stop_on_capture_failure", None)
+    key = "retry_check_loopback_reference"
+    audio_record[key] = parser.getboolean(capture_error_section(parser, audio_section, key), key, fallback=True)
+    return audio_record
 
 
 def ensure_output_dirs() -> None:
@@ -287,7 +289,8 @@ def sync_rft_from_config(config_file: str, save: bool = True) -> None:
 
 
 def sync_defaults_from_config(config_file: str, save: bool = True) -> None:
-    _sync_sweep_from_config(get_default_config_path(config_file), save=False)
+    _sync_sweep_from_config(config_file, save=False)
+    _project_data.setdefault("sweep_settings", {}).setdefault("sweep_start_hz", "10")
     _project_data.setdefault("stage1_vars", {})["fdw_rft_ms"] = str(get_system_rft_default(config_file))
     if save:
         save_project()
@@ -314,18 +317,6 @@ def set_system_rft_default(config_file: str, value: float) -> None:
     parser.set("scanner", "default_reflection_free_time_ms", str(value))
     with open(config_file, "w", encoding="utf-8") as f:
         parser.write(f)
-
-
-def get_default_config_path(config_file: str | Path = "config.ini") -> Path:
-    config_path = Path(config_file)
-    candidates = [
-        config_path.with_name(DEFAULT_CONFIG_FILENAME),
-        Path(DEFAULT_CONFIG_FILENAME),
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    return config_path
 
 
 def _sync_sweep_from_config(config_file: str | Path, save: bool = True) -> None:
@@ -363,32 +354,40 @@ def apply_to_config(config_file: str) -> bool:
         changed = True
     if _project_data.get("capture_locked"):
         for section, settings in project_capture_settings(_project_data).items():
+            if section == "dut_volume":
+                continue
             if not parser.has_section(section):
                 parser.add_section(section)
             parser[section].update(settings)
             changed = True
     else:
-        for section in ("sweep", "dut_volume"):
-            settings = _project_data.get(CAPTURE_SECTIONS[section])
-            if not isinstance(settings, dict):
-                continue
-            if not parser.has_section(section):
-                parser.add_section(section)
-            if section == "sweep":
-                settings = {"sweep_start_hz": "1", **settings}
-            for key, value in settings.items():
-                if section == "sweep" and key in SYSTEM_SWEEP_KEYS | OBSOLETE_SWEEP_CONFIG_KEYS:
-                    continue
-                parser.set(section, key, str(value))
-                changed = True
+        settings = _project_data.get("sweep_settings")
+        if isinstance(settings, dict):
+            if not parser.has_section("sweep"):
+                parser.add_section("sweep")
+            parser["sweep"].update({"sweep_start_hz": "1", **_project_sweep_settings(settings)})
+            changed = True
+
+    dut_volume = _project_data.get("dut_volume", {})
+    dut_volume = dut_volume if isinstance(dut_volume, dict) else {}
+    if parser.has_section("dut_volume") or dut_volume:
+        parser.remove_section("dut_volume")
+        parser["dut_volume"] = {
+            key: str(value) for key, value in dut_volume.items()
+            if _project_data.get("capture_locked") or value not in (None, "")
+        }
+        changed = True
 
     grid_vars = _project_data.get("grid_vars")
-    if isinstance(grid_vars, dict) and parser.has_section("motion_manager"):
-        filename = grid_vars.get("output_filename")
+    if parser.has_section("motion_manager"):
+        filename = grid_vars.get("output_filename") if isinstance(grid_vars, dict) else None
         if filename:
             filename = str((_project_dir / str(filename)).resolve())
             parser.set("motion_manager", "measurement_points_type", "FileMeasurementPoints")
             parser.set("motion_manager", "filename", str(filename))
+            changed = True
+        elif parser.get("motion_manager", "measurement_points_type", fallback="") == "FileMeasurementPoints":
+            parser.set("motion_manager", "filename", "")
             changed = True
 
     if changed:
@@ -441,8 +440,6 @@ def build_spl_calibration(
             else spl_db_float - reference_float
         )
     )
-    if offset_float is not None:
-        offset_float = _truncate_float(offset_float, 2)
     calibration = {
         "frd_db_offset": offset_float,
         "spl_db": spl_db_float,
@@ -503,6 +500,15 @@ def get_system_calibration(config_file: str | Path = "config.ini") -> Dict[str, 
     return _unflatten_calibration(dict(parser.items(CALIBRATION_SECTION)))
 
 
+def calibration_config_values(calibration: Dict[str, Any]) -> Dict[str, str]:
+    values = {}
+    for key, value in _flatten_calibration(calibration).items():
+        field = key.split(".", 1)[-1]
+        parsed = _parse_calibration_value(field, value)
+        values[key] = f"{parsed:.2f}" if isinstance(parsed, float) and not field.endswith("_vrms") else str(parsed)
+    return values
+
+
 def update_system_calibration(
     config_file: str | Path,
     calibration: Dict[str, Any],
@@ -518,15 +524,12 @@ def update_system_calibration(
     parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
     parser.optionxform = str  # type: ignore[assignment]
     parser.read(config_file)
-    if not parser.has_section(CALIBRATION_SECTION):
-        parser.add_section(CALIBRATION_SECTION)
     parser.remove_section(CALIBRATION_SECTION)
-    parser.add_section(CALIBRATION_SECTION)
-    for key, value in _flatten_calibration(current).items():
-        parser.set(CALIBRATION_SECTION, key, "None" if value is None else str(value))
+    values = calibration_config_values(current)
+    parser[CALIBRATION_SECTION] = values
     with open(config_file, "w", encoding="utf-8") as f:
         parser.write(f)
-    return current
+    return _unflatten_calibration(values)
 
 
 def apply_system_calibration_to_project(config_file: str | Path = "config.ini") -> None:

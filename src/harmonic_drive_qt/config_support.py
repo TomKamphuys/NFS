@@ -359,7 +359,7 @@ def validate_dut_volume(config_file: str) -> list[str]:
     :return: A list of human-readable field names that are missing or invalid.
         An empty list means the DUT volume is complete and valid.
     """
-    required = [
+    fields = [
         ("top_r", "Top Radius (mm)"),
         ("top_phi", "Top Phi (deg)"),
         ("top_z", "Top Height (mm)"),
@@ -370,11 +370,12 @@ def validate_dut_volume(config_file: str) -> list[str]:
     missing: list[str] = []
     parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
     parser.read(config_file)
-    if not parser.has_section("dut_volume"):
-        return [label for _, label in required]
     radius_keys = {"top_r", "bot_r"}
-    for key, label in required:
+    phi_keys = {"top_phi", "bot_phi"}
+    for key, label in fields:
         raw = parser.get("dut_volume", key, fallback="").strip()
+        if not raw and key in phi_keys:
+            continue
         if not raw or raw.lower() == "none":
             missing.append(label)
         else:

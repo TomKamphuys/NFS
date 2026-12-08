@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
 from harmonic_drive_qt.grid_pane import GridGeneratorPane
-from harmonic_drive_qt.qt_compat import QApplication
+from harmonic_drive_qt.qt_compat import QApplication, Qt
 from harmonic_drive_qt import project
 from nfs.datatypes import CylindricalPosition
 from nfs.motion_manager import MotionManagerFactory, CylindricalNoFlyZone
@@ -77,18 +77,23 @@ filename = test_grid.csv
     )
 
 
-def test_dut_volume_section_and_slave_synchronization(tmp_path, monkeypatch):
+def test_dut_volume_section_and_slave_synchronization(tmp_path, monkeypatch, qtbot):
     _app()
     monkeypatch.chdir(tmp_path)
     config_path = tmp_path / "config.ini"
     _write_config(config_path)
+    project.set_project_dir(tmp_path / "session", str(config_path))
+    project.update_dut_volume({"top_r": "210.0", "top_phi": "40.0", "top_z": "320.0",
+                               "bot_r": "50.0", "bot_phi": "10.0", "bot_z": "-40.0"})
+    project.save_project()
+    project.set_project_dir(tmp_path / "session", str(config_path))
 
     backend = Mock()
     backend.get_position.return_value = CylindricalPosition(180.0, 30.0, 290.0)
 
     pane = GridGeneratorPane(backend, str(config_path))
     try:
-        # Verify DUT Volume waypoints loaded from config
+        # Verify DUT Volume waypoints loaded from the saved project
         assert [f.text() for f in pane.dut_inputs["top"]] == ["210.0", "40.0", "320.0"]
         assert [f.text() for f in pane.dut_inputs["bottom"]] == ["50.0", "10.0", "-40.0"]
 
@@ -98,13 +103,19 @@ def test_dut_volume_section_and_slave_synchronization(tmp_path, monkeypatch):
         assert pane.slave_top is True
         assert pane.slave_bottom is True
 
-        # Update DUT Top waypoint and verify automatic slave synchronization
-        pane.dut_inputs["top"][0].setText("225.0")
-        pane.dut_inputs["top"][0].textEdited.emit("225.0")
+        pane.show()
+        pane.activateWindow()
+        top_radius, top_phi, _ = pane.dut_inputs["top"]
+        top_radius.setFocus()
+        qtbot.waitUntil(top_radius.hasFocus)
+        top_radius.selectAll()
+        qtbot.keyClicks(top_radius, "225.0")
         assert pane.waypoint_inputs["top"][0].text() == "225.0"
 
-        # Verify config was updated
         parser = configparser.ConfigParser()
+        parser.read(config_path)
+        assert parser.get("dut_volume", "top_r") == "210.0"
+        qtbot.keyClick(top_radius, Qt.Key.Key_Return)
         parser.read(config_path)
         assert parser.get("dut_volume", "top_r") == "225.0"
 
@@ -115,14 +126,31 @@ def test_dut_volume_section_and_slave_synchronization(tmp_path, monkeypatch):
         assert pane.slave_checkboxes["top"].isChecked() is False
 
         # Changing DUT Top again should NOT update Grid Generation Top
-        pane.dut_inputs["top"][0].setText("300.0")
-        pane.dut_inputs["top"][0].textEdited.emit("300.0")
+        top_radius.selectAll()
+        qtbot.keyClicks(top_radius, "300.0")
         assert pane.waypoint_inputs["top"][0].text() == "190.0"
+        parser.read(config_path)
+        assert parser.get("dut_volume", "top_r") == "225.0"
+        top_phi.setFocus()
+        parser.read(config_path)
+        assert parser.get("dut_volume", "top_r") == "300.0"
 
         # Re-enabling slave connection updates Grid Generation Top
         pane.slave_checkboxes["top"].setChecked(True)
         assert pane.slave_top is True
         assert pane.waypoint_inputs["top"][0].text() == "300.0"
+
+        pane._set_dut_waypoint_from_scanner("top")
+        parser.read(config_path)
+        assert parser.get("dut_volume", "top_r") == "180.0"
+
+        top_phi.selectAll()
+        qtbot.keyClick(top_phi, Qt.Key.Key_Backspace)
+        qtbot.keyClick(top_phi, Qt.Key.Key_Return)
+        parser.read(config_path)
+        assert parser.getfloat("dut_volume", "top_phi") == 0.0
+        assert top_phi.text() == ""
+        assert pane._waypoint("top") == (180.0, 0.0, 290.0)
     finally:
         pane.shutdown()
         pane.sync_timer.stop()

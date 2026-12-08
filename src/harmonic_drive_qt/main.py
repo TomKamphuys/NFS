@@ -22,13 +22,13 @@ if __name__ == "__main__":
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from harmonic_drive_qt.backend import BackendManager, Worker
+    from harmonic_drive_qt.backend import DUT_VOLUME_REQUIRED, BackendManager, Worker
     from harmonic_drive_qt.main_window import MainWindow
     from harmonic_drive_qt.qt_compat import QApplication, QMessageBox, QThreadPool, QTimer
     from harmonic_drive_qt.styles import app_stylesheet
     from harmonic_drive_qt.wheel_guard import WheelGuard
 else:
-    from .backend import BackendManager, Worker
+    from .backend import DUT_VOLUME_REQUIRED, BackendManager, Worker
     from .main_window import MainWindow
     from .qt_compat import QApplication, QMessageBox, QThreadPool, QTimer
     from .styles import app_stylesheet
@@ -53,7 +53,7 @@ def _startup_warning_is_audio_setup(message: str) -> bool:
 
 
 def show_startup_warning(window: MainWindow, backend: BackendManager) -> None:
-    if not backend.load_warning:
+    if not backend.load_warning or backend.load_warning == DUT_VOLUME_REQUIRED:
         return
     is_audio_setup_warning = _startup_warning_is_audio_setup(backend.load_warning)
     QMessageBox.warning(

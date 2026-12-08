@@ -386,8 +386,8 @@ def optimize_grid(grid, *, radius_mm=None, center_z_mm=None,
     Exchanges use positional row indices; dataframe index and all other columns
     are preserved. Progress is a callable accepting a string, or None.
     progress_callback receives dictionaries in the calling thread. Stages are
-    initializing, optimizing, finalizing and complete; fraction is 0..1 and
-    measures proposal progress (not a wall-time estimate). Exceptions propagate.
+    starting_workers, initializing, optimizing, finalizing and complete.
+    Progress fractions measure completed work within each stage. Exceptions propagate.
     """
     started = time.perf_counter()
     df = pd.read_csv(grid) if isinstance(grid, (str, Path)) else pd.DataFrame(grid).copy(deep=True)
@@ -452,9 +452,9 @@ def optimize_grid(grid, *, radius_mm=None, center_z_mm=None,
     ):
         raise ValueError("The supplied process evaluator has different optimizer settings")
     emit(f'Initialising {len(current)} points, orders {orders}, {len(frequencies)} frequencies; using {worker_count if owns_evaluator else evaluator.workers} process workers')
-    notify('initializing')
     with threadpool_limits(limits=1):
         if owns_evaluator:
+            notify('starting_workers')
             evaluator = _ProcessEvaluator(orders, frequencies, sound_speed, worker_count)
         try:
             matrix_total = len(orders) * len(frequencies)

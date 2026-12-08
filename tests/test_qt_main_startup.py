@@ -32,6 +32,18 @@ def test_startup_scanner_warning_opens_scanner_settings(monkeypatch):
     assert window.calls == [("settings", "scanner")]
 
 
+def test_startup_accepts_missing_dut_volume(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(qt_main.QMessageBox, "warning", lambda *args: warnings.append(args))
+    window = FakeWindow()
+    backend = SimpleNamespace(load_warning=qt_main.DUT_VOLUME_REQUIRED)
+
+    qt_main.show_startup_warning(window, backend)
+
+    assert warnings == []
+    assert window.calls == []
+
+
 def test_startup_audio_warning_opens_audio_setup(monkeypatch):
     warnings = []
     monkeypatch.setattr(qt_main.QMessageBox, "warning", lambda *args: warnings.append(args))

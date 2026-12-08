@@ -168,7 +168,7 @@ class MainWindow(QMainWindow):
         left_layout.setContentsMargins(0, 0, 0, 0)
         self.left_stack = QStackedWidget()
         self.left_stack.setMinimumWidth(220)
-        self.control_pane = ControlPane(self.backend, require_session_folder=self.require_session_folder)
+        self.control_pane = ControlPane(self.backend, require_session_folder=self._prepare_measurement_project)
         self.audio_pane = AudioSetupPane(self.backend, self.config_file, show_live_capture=self.show_live_capture)
         self.audio_pane.saved.connect(lambda: self.live_capture.refresh_all())
         self.left_stack.addWidget(self.control_pane)
@@ -498,7 +498,7 @@ class MainWindow(QMainWindow):
         old_pane = self.control_pane
         self.left_stack.removeWidget(old_pane)
         old_pane.deleteLater()
-        self.control_pane = ControlPane(self.backend, require_session_folder=self.require_session_folder)
+        self.control_pane = ControlPane(self.backend, require_session_folder=self._prepare_measurement_project)
         self._connect_control_pane_signals()
         self.left_stack.insertWidget(0, self.control_pane)
         if was_current:
@@ -589,8 +589,20 @@ class MainWindow(QMainWindow):
         if callable(flush):
             flush()
 
+    def _sync_grid_settings(self) -> None:
+        grid_pane = getattr(self, "grid_pane", None)
+        if grid_pane is not None:
+            grid_pane.sync_project_settings()
+
+    def _prepare_measurement_project(self) -> bool:
+        if not self.require_session_folder():
+            return False
+        self._sync_grid_settings()
+        return True
+
     def activate_project_context(self, path: str | Path, preserve_entered_name: bool) -> None:
         """Load/use a selected session folder without writing a project JSON."""
+        self._flush_audio_pane_changes()
         path = Path(path).expanduser()
         entered_name = self.project_name.text()
         try:
@@ -636,21 +648,24 @@ class MainWindow(QMainWindow):
                 path = Path(destination)
                 if any(path.iterdir()):
                     raise ValueError("Choose an empty folder for the new project.")
-                project.save_project_to(path, self.project_name.text(), self.config_file)
+                self._sync_grid_settings()
                 resolved_path = path.resolve()
                 switched_project = True
-            if switched_project:
-                project.set_project_dir(resolved_path, self.config_file)
-            project.set_project_name(self.project_name.text())
-            project.apply_to_config(self.config_file)
+            else:
+                if switched_project:
+                    project.set_project_dir(resolved_path, self.config_file)
+                else:
+                    self._sync_grid_settings()
+                project.apply_to_config(self.config_file)
+            project.save_project_to(resolved_path, self.project_name.text(), self.config_file)
             project.ensure_output_dirs()
-            project.save_project()
         except Exception as error:
             QMessageBox.warning(self, "Project setup", str(error))
             return
         self.backend.set_project_dir(path)
         if switched_project:
             self.backend.reload_nfs()
+            self._rebuild_grid_pane()
         self._refresh_metadata()
         self.project_path.setText(str(project.get_project_dir()))
         self.project_name.setText(project.get_project_name())

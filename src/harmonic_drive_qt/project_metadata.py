@@ -24,6 +24,7 @@ def lock_icon():
 
 SECTIONS = (
     ("audio_settings_used_at_time_of_capture", "Audio settings used at time of capture"),
+    ("audio_settings", "Audio settings"),
     ("stage5_vars", "Calibration"),
     ("sweep_settings", "Sweep settings"),
     ("dut_volume", "DUT volume"),
@@ -107,7 +108,7 @@ def metadata_html(document):
     parts = [f"<h1>{title}</h1><p>{status}</p>"]
     for key, heading in SECTIONS:
         settings = document.get(key, {})
-        if key == "audio_settings_used_at_time_of_capture":
+        if key in {"audio_settings", "audio_settings_used_at_time_of_capture"}:
             settings = _audio_device_values(settings)
         if key == "stage5_vars":
             settings = {k: v for k, v in settings.items() if k in PROJECT_CALIBRATION_KEYS}

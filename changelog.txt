@@ -1,4 +1,22 @@
 --------
+08/12/26
+--------
+Project saving and settings
+
+- Save writes the full project snapshot to `_project.json`, including DUT
+volume and geometry, grid and sweep settings, audio setup, calibration, and
+reflection-free time. Starting capture refreshes the snapshot and locks the
+project.
+
+- DUT Volume and DUT Geometry start blank on launch and in new projects.
+Opening a saved project restores its own DUT values.
+
+- Sweep settings load from the last-used values in `config.ini` on startup.
+
+- Grid optimizer message edited for clarity to state x of x "Point Pairs".
+
+
+--------
 06/12/26
 --------
 Config Fix:

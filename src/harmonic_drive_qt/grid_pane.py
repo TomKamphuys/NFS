@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import configparser
 from collections.abc import Callable
+from math import isfinite
 from pathlib import Path
 
 import pandas as pd
@@ -94,6 +95,11 @@ class DiagramLabel(QLabel):
             self.popup.close()
             self.popup = None
         super().leaveEvent(event)
+
+
+class PhiSpinBox(QDoubleSpinBox):
+    def fixup(self, text: str) -> str:
+        return super().fixup(text) if text.strip() else "0"
 
 
 class GridGeneratorPane(QWidget):
@@ -280,31 +286,19 @@ class GridGeneratorPane(QWidget):
         self.extra_position_rows: list[dict[str, object]] = []
         self.pending_extra_positions: list[dict] = []
 
-        parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
-        parser.read(self.config_file)
-        has_dut_section = parser.has_section("dut_volume")
-        top_r = parser.get("dut_volume", "top_r", fallback="") if has_dut_section else ""
-        top_phi = parser.get("dut_volume", "top_phi", fallback="") if has_dut_section else ""
-        top_z = parser.get("dut_volume", "top_z", fallback="") if has_dut_section else ""
-        bot_r = parser.get("dut_volume", "bot_r", fallback="") if has_dut_section else ""
-        bot_phi = parser.get("dut_volume", "bot_phi", fallback="") if has_dut_section else ""
-        bot_z = parser.get("dut_volume", "bot_z", fallback="") if has_dut_section else ""
-
         # DUT Volume inputs - the primary source for Top/Bottom
-        self.dut_inputs["top"] = (
-            self._optional_coord(top_r),
-            self._optional_coord(top_phi),
-            self._optional_coord(top_z),
-        )
-        self.dut_inputs["bottom"] = (
-            self._optional_coord(bot_r),
-            self._optional_coord(bot_phi),
-            self._optional_coord(bot_z),
-        )
+        dut_volume = project.get_project_data().get("dut_volume", {})
+        if not isinstance(dut_volume, dict):
+            dut_volume = {}
+        for key, prefix in (("top", "top"), ("bottom", "bot")):
+            self.dut_inputs[key] = tuple(
+                self._optional_coord(dut_volume.get(f"{prefix}_{axis}")) for axis in ("r", "phi", "z")
+            )
 
         for dut_k in ("top", "bottom"):
             for edit in self.dut_inputs[dut_k]:
-                edit.textEdited.connect(lambda _text, k=dut_k: self._on_dut_input_edited(k))
+                edit.textEdited.connect(lambda _text, k=dut_k: self._sync_slaved_grid_waypoint(k))
+                edit.editingFinished.connect(self._save_dut_volume_to_config)
 
         # All waypoint rows including DUT-specific ones
         rows = [
@@ -333,7 +327,7 @@ class GridGeneratorPane(QWidget):
                     dut_phi_txt = self.dut_inputs[key][1].text().strip()
                     dut_z_txt = self.dut_inputs[key][2].text().strip()
                     if (r.text().strip() != dut_r_txt or
-                            phi.text().strip() != dut_phi_txt or
+                            (phi.text().strip() or "0.0") != (dut_phi_txt or "0.0") or
                             z.text().strip() != dut_z_txt):
                         if key == "top":
                             self.slave_top = False
@@ -490,10 +484,6 @@ class GridGeneratorPane(QWidget):
         layout.addWidget(btn)
         return w
 
-    def _on_dut_input_edited(self, key: str) -> None:
-        self._save_dut_volume_to_config()
-        self._sync_slaved_grid_waypoint(key)
-
     def _sync_slaved_grid_waypoint(self, key: str) -> None:
         if key == "top" and self.slave_top:
             dut_r, dut_phi, dut_z = self.dut_inputs["top"]
@@ -549,21 +539,12 @@ class GridGeneratorPane(QWidget):
             self._sync_slaved_grid_waypoint(key)
 
     def _save_dut_volume_to_config(self) -> None:
+        dut_vars = self._dut_volume_settings()
         parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
         parser.optionxform = str  # type: ignore[assignment]
         parser.read(self.config_file)
         if not parser.has_section("dut_volume"):
             parser.add_section("dut_volume")
-        top_r, top_phi, top_z = self.dut_inputs["top"]
-        bot_r, bot_phi, bot_z = self.dut_inputs["bottom"]
-        dut_vars = {
-            "top_r": top_r.text().strip(),
-            "top_phi": top_phi.text().strip(),
-            "top_z": top_z.text().strip(),
-            "bot_r": bot_r.text().strip(),
-            "bot_phi": bot_phi.text().strip(),
-            "bot_z": bot_z.text().strip(),
-        }
         for k, v in dut_vars.items():
             if v:
                 parser.set("dut_volume", k, v)
@@ -576,6 +557,15 @@ class GridGeneratorPane(QWidget):
         except OSError:
             pass
         project.update_dut_volume(dut_vars)
+
+    def _dut_volume_settings(self) -> dict:
+        settings = {}
+        for key, prefix in (("top", "top"), ("bottom", "bot")):
+            r, phi, z = (field.text().strip() for field in self.dut_inputs[key])
+            settings[f"{prefix}_r"] = r
+            settings[f"{prefix}_phi"] = phi or ("0.0" if r and z else "")
+            settings[f"{prefix}_z"] = z
+        return settings
                     
     def _diagram_path(self, image_name: str | None) -> Path | None:
         if not image_name:
@@ -878,8 +868,9 @@ class GridGeneratorPane(QWidget):
         popup.show()
         self.viewer_more_popup = popup
 
-    def _spin(self, value: float, min_value: float, max_value: float, suffix: str, decimals: int = 1) -> QDoubleSpinBox:
-        spin = QDoubleSpinBox()
+    def _spin(self, value: float, min_value: float, max_value: float, suffix: str, decimals: int = 1,
+              *, spin_type: type[QDoubleSpinBox] = QDoubleSpinBox) -> QDoubleSpinBox:
+        spin = spin_type()
         spin.setRange(min_value, max_value)
         spin.setDecimals(decimals)
         spin.setValue(value)
@@ -925,17 +916,19 @@ class GridGeneratorPane(QWidget):
 
     def _waypoint(self, key: str) -> tuple[float, float, float] | None:
         r, phi, z = self.waypoint_inputs[key]
-        values = (self._coord_value(r), self._coord_value(phi), self._coord_value(z))
-        if any(value is None for value in values):
+        radius, height = self._coord_value(r), self._coord_value(z)
+        if radius is None or height is None:
             return None
-        return values  # type: ignore[return-value]
+        angle = self._coord_value(phi)
+        return radius, 0.0 if angle is None else angle, height
 
     def _add_extra_position_to_dut(self, saved: dict | None = None) -> None:
         """Add an extra position row to the DUT Geometry column."""
         saved = saved or {}
         name = QLineEdit(str(saved.get("name") or f"point_{len(self.extra_position_rows) + 1}"))
         r = self._spin(float(_normalize_decimal_text(str(saved.get("r") or 0.0))), -2000, 2000, "")
-        phi = self._spin(float(_normalize_decimal_text(str(saved.get("phi") or 0.0))), -360, 360, "")
+        phi = self._spin(float(_normalize_decimal_text(str(saved.get("phi") or 0.0))), -360, 360, "",
+                         spin_type=PhiSpinBox)
         z = self._spin(float(_normalize_decimal_text(str(saved.get("z") or 0.0))), -2000, 2000, "")
 
         w = QWidget()
@@ -1039,12 +1032,23 @@ class GridGeneratorPane(QWidget):
     def generate_and_plan(self) -> None:
         if not self.require_session_folder():
             return
-        geometry_mode = self._generation_geometry_mode()
-        if geometry_mode is None:
-            return
         from nfs.dataset import locked_project
         if locked_project(project.get_project_dir()):
             QMessageBox.warning(self, "Locked measurement project", "Save the settings as a new project before generating a grid.")
+            return
+        try:
+            tweeter = self._waypoint("tweeter")
+        except ValueError:
+            tweeter = None
+        if tweeter is None or not all(isfinite(value) for value in tweeter):
+            QMessageBox.warning(
+                self, "Grid Generation",
+                "Set the Tweeter Point in DUT Geometry before generating a grid. "
+                "Enter the radius (R) and height (Z). Phi defaults to 0° when left blank.",
+            )
+            return
+        geometry_mode = self._generation_geometry_mode()
+        if geometry_mode is None:
             return
         optimizer = None
         if self.optimizer_enabled.isChecked():
@@ -1156,10 +1160,13 @@ class GridGeneratorPane(QWidget):
         generated = generate_measurement_grid(**settings)
         if optimizer is not None:
             def progress(event):
-                if event["stage"] in ("initializing", "optimizing"):
-                    self.generation_progress.emit(
-                        f"{event['stage'].capitalize()} grid... {event['completed']}/{event['total']}"
-                    )
+                count = f"{event['completed']}/{event['total']}"
+                if event["stage"] == "starting_workers":
+                    self.generation_progress.emit("Starting workers…")
+                elif event["stage"] == "optimizing":
+                    self.generation_progress.emit(f"Optimizing {count} point pairs")
+                elif event["stage"] == "initializing":
+                    self.generation_progress.emit(f"Initializing {count} matrices")
             generated, _ = optimize_grid(generated, **optimizer, progress=None, progress_callback=progress)
         if project.get_project_dir() != project_dir or locked_project(project_dir):
             raise RuntimeError("The project changed or became locked during grid generation.")
@@ -1178,10 +1185,32 @@ class GridGeneratorPane(QWidget):
         self.grid_saved.emit(output_path.name, grid_vars)
         self.generated.emit(planned, str(output_path))
 
-    def _grid_vars(self, filename: str, effective_geometry: dict | None = None) -> dict:
+    def sync_project_settings(self) -> None:
+        saved_grid = project.get_project_data().get("grid_vars")
+        filename = saved_grid.get("output_filename") if isinstance(saved_grid, dict) else None
+        geometry = None
+        if filename:
+            try:
+                top, bottom = self._waypoint("top"), self._waypoint("bottom")
+            except ValueError:
+                top = bottom = None
+            if top is not None and bottom is not None:
+                geometry = calculate_geometry_from_cylindrical_waypoints(top, bottom)
+        settings = self._grid_vars(filename, geometry)
+        project.update_dut_volume(self._dut_volume_settings())
+        project.update_grid_vars(settings)
+
+    def _grid_vars(self, filename: str | None, effective_geometry: dict | None = None) -> dict:
         def wp_value(key: str, index: int):
-            waypoint = self._waypoint(key)
-            return "" if waypoint is None else waypoint[index]
+            fields = self.waypoint_inputs[key]
+            field = fields[index]
+            try:
+                value = self._coord_value(field)
+            except ValueError:
+                return field.text().strip()
+            if value is None and index == 1 and fields[0].text().strip() and fields[2].text().strip():
+                return 0.0
+            return "" if value is None else value
 
         effective_geometry = effective_geometry or {}
         return {

@@ -103,8 +103,8 @@ def _write_config(content: str) -> str:
 def test_validate_dut_volume_complete():
     cfg = _write_config(
         "[dut_volume]\n"
-        "top_r = 290.0\ntop_phi = 45.0\ntop_z = 350.0\n"
-        "bot_r = 39.0\nbot_phi = 0.0\nbot_z = -50.0\n"
+        "top_r = 290.0\ntop_phi = \ntop_z = 350.0\n"
+        "bot_r = 39.0\nbot_z = -50.0\n"
     )
     try:
         assert validate_dut_volume(cfg) == []
@@ -116,7 +116,7 @@ def test_validate_dut_volume_missing_section():
     cfg = _write_config("[motion_manager]\ntype = mock\n")
     try:
         missing = validate_dut_volume(cfg)
-        assert len(missing) == 6
+        assert len(missing) == 4
     finally:
         os.unlink(cfg)
 
@@ -130,9 +130,8 @@ def test_validate_dut_volume_empty_fields():
     try:
         missing = validate_dut_volume(cfg)
         assert "Bot Radius (mm)" in missing
-        assert "Bot Phi (deg)" in missing
         assert "Bot Height (mm)" in missing
-        assert len(missing) == 3
+        assert len(missing) == 2
     finally:
         os.unlink(cfg)
 
@@ -140,13 +139,14 @@ def test_validate_dut_volume_empty_fields():
 def test_validate_dut_volume_non_numeric():
     cfg = _write_config(
         "[dut_volume]\n"
-        "top_r = abc\ntop_phi = 45.0\ntop_z = 350.0\n"
+        "top_r = abc\ntop_phi = abc\ntop_z = 350.0\n"
         "bot_r = 39.0\nbot_phi = 0.0\nbot_z = -50.0\n"
     )
     try:
         missing = validate_dut_volume(cfg)
         assert "Top Radius (mm)" in missing
-        assert len(missing) == 1
+        assert "Top Phi (deg)" in missing
+        assert len(missing) == 2
     finally:
         os.unlink(cfg)
 
@@ -166,7 +166,7 @@ def test_validate_dut_volume_none_value():
 
 def test_validate_dut_volume_nonexistent_file():
     missing = validate_dut_volume("/nonexistent/path/config.ini")
-    assert len(missing) == 6
+    assert len(missing) == 4
 
 
 def test_validate_dut_volume_negative_top_radius():

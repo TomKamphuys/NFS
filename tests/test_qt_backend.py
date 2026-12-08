@@ -134,6 +134,38 @@ def test_backend_load_reports_audio_setup_warning_without_scanner_label(monkeypa
     assert "Near Field Scanner unavailable" not in manager.load_warning
 
 
+@pytest.mark.parametrize("missing_volume", [True, False])
+def test_backend_distinguishes_missing_dut_volume_from_invalid_safety_settings(monkeypatch, missing_volume):
+    error = (
+        "Missing required safety parameter 'top_r' in section [dut_volume]."
+        if missing_volume else "Invalid non-numeric value for safety parameter 'top_r' in section [dut_volume]."
+    )
+
+    def raise_safety_error(_scanner, _config_file):
+        raise qt_backend.SafetyConfigurationError(error)
+
+    monkeypatch.setattr(qt_backend.NearFieldScannerFactory, "create", raise_safety_error)
+    messages = []
+    sink = qt_backend.logger.add(
+        lambda message: messages.append(message.record),
+        level="INFO",
+        filter=lambda record: record["function"] == "reload_nfs",
+    )
+    manager = BackendManager("config.ini")
+    try:
+        manager.scanner = object()
+        manager.reload_nfs()
+        assert manager.nfs is None
+        expected = qt_backend.DUT_VOLUME_REQUIRED if missing_volume else f"Near Field Scanner unavailable: {error}"
+        assert manager.load_warning == expected
+        assert [(record["level"].name, record["message"]) for record in messages] == [
+            ("INFO" if missing_volume else "WARNING", expected),
+        ]
+    finally:
+        manager.shutdown()
+        qt_backend.logger.remove(sink)
+
+
 def test_test_sweep_uses_audio_backend_when_scanner_backend_is_missing(monkeypatch):
     audio = FakeAudio()
     monkeypatch.setattr(qt_backend.AudioFactory, "create", lambda _config_file: audio)

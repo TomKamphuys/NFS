@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
 from harmonic_drive_qt import project
+from harmonic_drive_qt.grid_pane import GridGeneratorPane
 from harmonic_drive_qt.main_window import MainWindow, NO_SESSION_FOLDER_TEXT
 from harmonic_drive_qt.qt_compat import QApplication, QLineEdit, QStackedWidget, QWidget, Signal
 from harmonic_drive_qt.live_capture import LiveCapturePane
@@ -204,16 +206,66 @@ def test_qt_save_button_persists_selected_session_with_entered_name(tmp_path):
     config_file = tmp_path / "config.ini"
     session_dir = tmp_path / "speaker_b"
     _write_config(config_file)
+    (tmp_path / "config_default.ini").write_text("[sweep]\nsweep_dur_s = 4.0\n", encoding="utf-8")
+    with config_file.open("a", encoding="utf-8") as config:
+        config.write("\n[audio]\nfs = 48000\n\n[dut_volume]\ntop_r = 999\n")
+    calibration = {
+        "reference_input_rms_dbfs": -31.2367,
+        "voltage_calibration": {"reference_input_vrms": 0.0082},
+        "input_calibration_method": "voltage",
+        "spl_db": None,
+    }
+    project.update_system_calibration(config_file, calibration)
+    assert project.calibration_config_values(calibration) == project.calibration_config_values(
+        project.get_system_calibration(config_file)
+    )
     project.set_project_dir(tmp_path / "working", str(config_file))
+    assert project.get_project_data()["sweep_settings"]["sweep_dur_s"] == "1.0"
 
     window = _window_shell(config_file)
     window.activate_project_context(session_dir, preserve_entered_name=False)
     window.project_name.setText("Speaker B")
+    pane = GridGeneratorPane(window.backend, str(config_file))
+    window.grid_pane = pane
+    try:
+        assert pane.dut_inputs["top"][0].text() == ""
+        parser = project.configparser.ConfigParser()
+        parser.read(config_file)
+        assert not parser.has_option("dut_volume", "top_r")
+        pane.dut_inputs["top"][0].setText("210.0")
+        pane.waypoint_inputs["tweeter"][2].setText("260.0")
+        window.save_project_context()
 
-    window.save_project_context()
+        saved_files = list(session_dir.glob("*_project.json"))
+        assert [path.name for path in saved_files] == ["Speaker_B_project.json"]
+        saved = json.loads(saved_files[0].read_text(encoding="utf-8"))
+        assert not saved.get("capture_locked")
+        assert saved["sweep_settings"]["sweep_dur_s"] == "1.0"
+        assert saved["audio_settings"]["fs"] == "48000"
+        assert saved["dut_volume"]["top_r"] == "210.0"
+        assert saved["grid_vars"]["wp_tw_z"] == 260.0
+        assert not saved["grid_vars"]["output_filename"]
+        assert saved["stage5_vars"] == {
+            "reference_input_rms_dbfs": -31.24,
+            "voltage_calibration": {"reference_input_vrms": 0.0082},
+            "input_calibration_method": "voltage",
+            "spl_db": None,
+        }
+        assert "reference_input_rms_dbfs = -31.24" in config_file.read_text(encoding="utf-8")
 
-    saved_files = list(session_dir.glob("*_project.json"))
-    assert [path.name for path in saved_files] == ["Speaker_B_project.json"]
+        config_file.write_text(config_file.read_text(encoding="utf-8").replace("fs = 48000", "fs = 96000"),
+                               encoding="utf-8")
+        pane.waypoint_inputs["tweeter"][2].setText("270.0")
+        assert window._prepare_measurement_project()
+        project.save_project_to(session_dir, "Speaker B", str(config_file), begin_capture=True)
+        saved = json.loads(saved_files[0].read_text(encoding="utf-8"))
+        assert saved["capture_locked"] is True
+        assert saved["audio_settings_used_at_time_of_capture"]["fs"] == "96000"
+        assert saved["grid_vars"]["wp_tw_z"] == 270.0
+    finally:
+        pane.shutdown()
+        pane.sync_timer.stop()
+        pane.deleteLater()
 
 
 def test_qt_save_button_does_not_reload_and_reset_flushed_hpf_settings(tmp_path):

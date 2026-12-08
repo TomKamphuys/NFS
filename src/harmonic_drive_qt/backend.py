@@ -21,8 +21,12 @@ from nfs import NearFieldScannerFactory, ScannerFactory
 from nfs.audio_factory import AudioFactory
 from nfs.audio_process import get_audio_process, shutdown_audio_process
 from nfs.logging_config import setup_logging
+from nfs.motion_manager import SafetyConfigurationError
 
 from .qt_compat import QObject, QRunnable, Signal, Slot
+
+
+DUT_VOLUME_REQUIRED = "Enter the DUT Volume in Grid Generation & Planning before capturing measurements."
 
 
 def is_audio_setup_error(message: str) -> bool:
@@ -233,8 +237,16 @@ class BackendManager:
                 self.nfs.set_project_directory(self.project_dir)
             self.load_warning = None
         except Exception as exc:
-            self.load_warning = format_nfs_error(exc)
-            logger.warning("{}: {}", self.load_warning, exc)
+            if (
+                isinstance(exc, SafetyConfigurationError)
+                and str(exc).startswith("Missing required safety parameter ")
+                and "in section [dut_volume]." in str(exc)
+            ):
+                self.load_warning = DUT_VOLUME_REQUIRED
+                logger.info(DUT_VOLUME_REQUIRED)
+            else:
+                self.load_warning = format_nfs_error(exc)
+                logger.warning("{}", self.load_warning)
 
         if self.project_dir is not None:
             self.set_project_dir(self.project_dir)
@@ -299,7 +311,9 @@ class BackendManager:
         if threading.current_thread() is not self._audio_thread:
             return self._run_audio(self.take_single_measurement)
         if self.nfs is None:
-            raise RuntimeError("NFS backend is not loaded")
+            self.reload_nfs()
+        if self.nfs is None:
+            raise RuntimeError(self.load_warning or "NFS backend is not loaded")
         self.clear_preview_ir()
         self.stop_sine()
         self._run_audio(self.nfs.take_single_measurement)
@@ -409,10 +423,11 @@ class BackendManager:
         if locked and capture_settings(self.config_file) != project_capture_settings(locked[1]):
             raise ValueError("Re-capture requires the settings saved when this measurement started.")
         if locked:
-            from .project import get_system_calibration, PROJECT_CALIBRATION_KEYS
+            from .project import calibration_config_values, get_system_calibration, PROJECT_CALIBRATION_KEYS
             calibration = {key: value for key, value in locked[1].get("stage5_vars", {}).items()
                            if key in PROJECT_CALIBRATION_KEYS}
-            if calibration != get_system_calibration(self.config_file):
+            current = get_system_calibration(self.config_file)
+            if calibration_config_values(calibration) != calibration_config_values(current):
                 raise ValueError("Re-capture requires the calibration saved in the project.")
             if not (folder / "debug" / "reference.npz").is_file():
                 raise ValueError("Restore the dataset reference.npz before re-capturing.")
