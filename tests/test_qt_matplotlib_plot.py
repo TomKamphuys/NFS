@@ -19,6 +19,26 @@ def _app():
     return QApplication.instance() or QApplication([])
 
 
+def test_latest_ir_discovery_includes_tuple_names_and_excludes_distortion(tmp_path, monkeypatch):
+    measurement_set = tmp_path / "measurement_set"
+    review_attempt = measurement_set / "review_attempts" / "scan" / "attempt_001"
+    review_attempt.mkdir(parents=True)
+    monkeypatch.setattr(live_capture, "_project_dir", lambda: tmp_path)
+
+    suffixed_ir = measurement_set / "District_r200_ph0_z50_ir.wav"
+    tuple_ir = review_attempt / "(200.0, 0.0, 50.0)_001.wav"
+    distortion_ir = measurement_set / "scan_dist_ir.wav"
+    non_ir = measurement_set / "notes.wav"
+    for path in (suffixed_ir, tuple_ir, distortion_ir, non_ir):
+        path.touch()
+    for path, modified in ((suffixed_ir, 1), (tuple_ir, 2), (distortion_ir, 3), (non_ir, 4)):
+        os.utime(path, (modified, modified))
+
+    assert live_capture._find_latest_ir_file() == tuple_ir
+    os.utime(tuple_ir, (0, 0))
+    assert live_capture._find_latest_ir_file() == suffixed_ir
+
+
 def test_header_combo_has_visible_dropdown_affordance():
     _app()
     combo = QComboBox()
@@ -201,6 +221,28 @@ def test_frequency_response_uses_file_nyquist_limit(tmp_path, monkeypatch):
     _args, kwargs = pane.frequency.set_data.call_args
     assert kwargs["x_range"] == (20.0, 24000.0)
     assert max(_args[0]) <= 24000.0
+
+
+def test_impulse_crop_uses_recording_relative_time_axis(monkeypatch):
+    ir = np.zeros(2048)
+    ir[1200] = 1.0
+    preview = {"ir_linear": ir, "fs": 48000}
+    monkeypatch.setattr(live_capture, "_project_frd_db_offset", lambda: None)
+    pane = SimpleNamespace(
+        backend=SimpleNamespace(get_preview_ir=lambda: preview),
+        fr_smoothing_fraction=0,
+        imp_section=Mock(),
+        freq_section=Mock(),
+        impulse=Mock(),
+        frequency=Mock(),
+    )
+
+    live_capture.LiveCapturePane.refresh_ir_plots(pane)
+
+    plotted_time = pane.impulse.set_data.call_args.args[0]
+    expected_time = np.arange(1020, 1740) / 48000 * 1000.0
+    np.testing.assert_allclose(plotted_time, expected_time)
+    assert plotted_time[0] > 0.0
 
 
 @pytest.mark.parametrize('linear', [True, False])

@@ -1,6 +1,7 @@
 import numpy as np
 
 from nfs.datatypes import CylindricalPosition
+from nfs.utils.geometry import cart_to_cyl
 
 
 class SphericalMeasurementPoints:
@@ -68,10 +69,13 @@ class SphericalMeasurementPoints:
         y = self._radius * np.sin(self._theta) * np.sin(self._phi)
         z = self._radius * np.cos(self._theta)
 
-        r = np.sqrt(x**2 + y**2)
-        theta = np.arctan2(x, y)
+        r, theta, z = cart_to_cyl(x, y, z)
+        position = CylindricalPosition(r, theta, z + self._radius)
 
-        return CylindricalPosition(r, theta/np.pi*180, z + self._radius)  # zero is at bottom of sphere
+        if self._last_circle and self._n == self._m_phi:
+            self._ready = True
+
+        return position  # zero is at bottom of sphere
 
     def _go_to_next_circle(self):
         """
@@ -80,9 +84,9 @@ class SphericalMeasurementPoints:
         self._theta = np.pi * (self._m + 0.5) / self._m_theta  # theta of the circle
         self._m_phi = round(2 * np.pi * np.sin(self._theta) / self._d_phi)  # number of points on circle
 
-        self._m += 1
         if self._m == self._m_theta - 1:
             self._last_circle = True
+        self._m += 1
 
     def _go_to_next_point(self):
         """
@@ -90,8 +94,6 @@ class SphericalMeasurementPoints:
         circle when the current one is exhausted.
         """
         if self._n == self._m_phi:
-            if self._last_circle:
-                self._ready = True
             self._n = 0
             self._go_to_next_circle()
 

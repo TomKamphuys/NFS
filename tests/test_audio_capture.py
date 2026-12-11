@@ -501,6 +501,47 @@ def setup_capture(monkeypatch, tmp_path):
     monkeypatch.setattr(engine, '_run_sweep', lambda: result)
     return engine, result
 
+
+def test_capture_wav_comments_record_inverse_provenance(monkeypatch, tmp_path):
+    engine, _ = setup_capture(monkeypatch, tmp_path)
+    engine.set_session_directory(tmp_path)
+
+    result = engine.measure_ir(CylindricalPosition(100, 0, 0), save=True)
+    paths = [tmp_path / result['name'], *((tmp_path / 'Distortion').glob('*.wav'))]
+
+    assert len(paths) == 2
+    for path in paths:
+        with sf.SoundFile(path) as wav:
+            assert wav.title == path.name
+            comment = wav.comment
+        assert 'ESS_inverse=matched_full_fft_v2' in comment
+        assert 'matched_v1' not in comment
+        assert 'ESS_L_s=' in comment
+        assert 'ESS_guard_samples=' in comment
+        assert 'ESS_active_duration_s=' in comment
+        assert 'capture_sequence=marker_then_dual_sweep_v1' in comment
+
+    raw_path = engine.debug_dir / f"{result['name'].removesuffix('_ir.wav')}_capture.wav"
+    with sf.SoundFile(raw_path) as wav:
+        assert wav.title == raw_path.name
+        comment = wav.comment
+    assert 'ESS_inverse=matched_full_fft_v2' in comment
+    assert 'matched_v1' not in comment
+
+
+def test_wav_comment_omits_inverse_when_capture_provenance_is_unavailable(tmp_path):
+    engine = make_engine()
+    path = tmp_path / 'without_provenance.wav'
+
+    engine._save_wav_with_metadata(path, np.zeros(32, dtype=np.float32), path.name)
+
+    with sf.SoundFile(path) as wav:
+        assert wav.title == path.name
+        comment = wav.comment
+    assert 'ESS_inverse=' not in comment
+    assert 'matched_v1' not in comment
+
+
 def test_locked_set_replays_raw_capture_and_shares_reference_with_recapture(monkeypatch, tmp_path):
     import soundfile as sf
     from nfs.review_capture import load_capture_reference
@@ -966,6 +1007,9 @@ def test_stream_health_rejection_archive_preserves_raw_channels_and_reference(tm
     document = json.loads(failure_path.read_text(encoding='utf-8'))
     with sf.SoundFile(capture_path) as wav_info:
         assert wav_info.subtype == 'FLOAT'
+        comment = wav_info.comment
+    assert 'ESS_inverse=matched_full_fft_v2' in comment
+    assert 'matched_v1' not in comment
     raw, sample_rate = sf.read(capture_path, dtype='float32', always_2d=True)
     assert sample_rate == FS
     assert raw.shape == (len(capture['raw_recordings'][0]), 2)

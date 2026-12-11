@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import configparser
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -278,14 +279,32 @@ def _find_latest_ir_file() -> Path | None:
         root / "Recordings",
     ]
     files: list[Path] = []
+
+    def is_ir_file(path: Path) -> bool:
+        name = path.name
+        return (
+            "_dist" not in path.stem.lower()
+            and (
+                name.lower().endswith("_ir.wav")
+                or re.fullmatch(
+                    r"\(-?[\d.]+,\s*-?[\d.]+,\s*-?[\d.]+\)(?:_\d{3,})?\.wav",
+                    name,
+                    re.IGNORECASE,
+                ) is not None
+            )
+        )
+
     for directory in dirs:
         if directory.exists():
             files.extend(
-                path for path in directory.glob("*_ir.wav")
-                if "dist" not in path.name.lower()
+                path for path in directory.iterdir()
+                if path.is_file() and is_ir_file(path)
             )
-    attempts = root/'measurement_set'/'review_attempts'
-    files.extend(attempts.glob('*/*/*_ir.wav'))
+    attempts = root / "measurement_set" / "review_attempts"
+    files.extend(
+        path for path in attempts.glob("*/*/*")
+        if path.is_file() and is_ir_file(path)
+    )
     return max(files, key=lambda path: path.stat().st_mtime) if files else None
 
 
@@ -1286,7 +1305,7 @@ class LiveCapturePane(QWidget):
         start = max(0, peak_idx - int(zoom_samples / 4))
         end = min(len(ir), start + zoom_samples)
         ir_zoom = ir[start:end]
-        time_axis = np.arange(len(ir_zoom)) / fs * 1000.0
+        time_axis = np.arange(start, start + len(ir_zoom)) / fs * 1000.0
         self.impulse.set_data(
             time_axis,
             ir_zoom,

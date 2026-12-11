@@ -27,3 +27,9 @@ def cyl_to_cart(cylindrical_position: CylindricalPosition) -> tuple[float, float
     x = r * np.cos(t)
     y = r * np.sin(t)
     return x, y, z
+
+
+def cart_to_cyl(x, y, z):
+    radius = np.sqrt(x ** 2 + y ** 2)
+    angle = np.degrees(np.arctan2(y, x))
+    return radius, angle, z
