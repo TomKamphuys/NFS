@@ -537,7 +537,7 @@ def test_integration_with_mock_audio(mock_process, tmp_path, device_settings):
 
     # Check if metrics file was created
     # Dimitri naming: r100_ph0_z10
-    metrics_file = tmp_path / "debug" / "r100_ph0_z10_metrics.json"
+    metrics_file = tmp_path / "debug" / "r100p0_ph0p0_z10p0_metrics.json"
     assert metrics_file.exists()
 
 

@@ -11,7 +11,7 @@ class DSPUtils:
         """Formats a number for safe filenames (e.g., 4.5 -> '4p5')."""
         if val is None:
             return "NA"
-        return str(val).replace(".", "p")
+        return f"{val:.1f}".replace(".", "p")
 
     @staticmethod
     def db_to_lin(db: float) -> float:

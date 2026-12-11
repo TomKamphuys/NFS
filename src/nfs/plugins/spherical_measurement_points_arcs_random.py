@@ -1,6 +1,7 @@
 import numpy as np
 
 from nfs.datatypes import CylindricalPosition
+from nfs.utils.geometry import cart_to_cyl
 
 
 class SphericalMeasurementPointsArcsRandom:
@@ -73,8 +74,7 @@ class SphericalMeasurementPointsArcsRandom:
         self._current_index = 0
 
     def _convert_to_sorted_cylindrical_coordinates(self, x, y, z):
-        r_temp = np.sqrt(x ** 2 + y ** 2)
-        theta_cyl_temp = np.arctan2(x, y) / np.pi * 180
+        r_temp, theta_cyl_temp, z = cart_to_cyl(x, y, z)
         theta_cyl_temp = np.around(theta_cyl_temp, 0)  # this makes sure angular steps of a degree are taken
         sorted_indices = np.argsort(theta_cyl_temp * 100000 + z)
         r_cyl = r_temp[sorted_indices]

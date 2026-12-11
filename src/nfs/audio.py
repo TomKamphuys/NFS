@@ -419,7 +419,8 @@ class Audio(IAudio):
                 capture.get('capture_metadata', {}).get('linear_ir_samples'))
             raw_channels = capture['raw_recordings']
             self._save_wav_with_metadata(
-                capture_path, np.column_stack(raw_channels), capture_filename, subtype='FLOAT')
+                capture_path, np.column_stack(raw_channels), capture_filename, subtype='FLOAT',
+                capture_metadata=capture.get('capture_metadata'))
 
             capture_metadata = capture.get('capture_metadata', {})
             aligned_repeats = capture_metadata.get('aligned_repeats', []) or []
@@ -512,7 +513,8 @@ class Audio(IAudio):
         return self._capture_component()._get_api_name(dev_index)
 
     def _save_wav_with_metadata(self, filepath: Path, data: np.ndarray, title: str,
-                                subtype: Optional[str] = None) -> None:
+                                subtype: Optional[str] = None,
+                                capture_metadata: Optional[Dict[str, Any]] = None) -> None:
         """Saves a WAV file and embeds metadata into standard RIFF chunks."""
         channels = data.shape[1] if len(data.shape) > 1 else 1
 
@@ -525,13 +527,17 @@ class Audio(IAudio):
             f.title = title
             # f.comment writes the ICMT chunk; Windows is more likely to show this
             if hasattr(self.sweep_gen, "log_sweep_rate"):
-                f.comment = (
-                    f"{title}; ESS_inverse=matched_v1; "
-                    f"ESS_L_s={self.sweep_gen.log_sweep_rate:.17g}; "
-                    f"ESS_guard_samples={self.sweep_gen.guard_samples}; "
-                    f"ESS_active_duration_s={self.sweep_gen.active_duration_s:.17g}; "
-                    "capture_sequence=marker_then_dual_sweep_v1"
-                )
+                comment_fields = [title]
+                inverse_method = (capture_metadata or {}).get('inverse_method')
+                if inverse_method:
+                    comment_fields.append(f'ESS_inverse={inverse_method}')
+                comment_fields.extend((
+                    f"ESS_L_s={self.sweep_gen.log_sweep_rate:.17g}",
+                    f"ESS_guard_samples={self.sweep_gen.guard_samples}",
+                    f"ESS_active_duration_s={self.sweep_gen.active_duration_s:.17g}",
+                    "capture_sequence=marker_then_dual_sweep_v1",
+                ))
+                f.comment = '; '.join(comment_fields)
             else:
                 f.comment = title
             f.write(data)
@@ -715,7 +721,7 @@ class Audio(IAudio):
                 filename = f"{base_label}_capture.wav"
                 self._save_wav_with_metadata(
                     self.debug_dir / filename, np.column_stack(result['raw_recordings']),
-                    filename, subtype='FLOAT',
+                    filename, subtype='FLOAT', capture_metadata=result['capture_metadata'],
                 )
                 if not getattr(self, "_locked_reference", None):
                     sidecar = self.debug_dir / f"{base_label}_capture.json"
@@ -729,10 +735,14 @@ class Audio(IAudio):
 
 
             if save:
-                self._save_wav_with_metadata(ir_path, ir_linear, ir_path.name, subtype='FLOAT')
+                self._save_wav_with_metadata(
+                    ir_path, ir_linear, ir_path.name, subtype='FLOAT',
+                    capture_metadata=result['capture_metadata'])
                 logger.info(f"Saved Linear IR: {ir_path.name}")
 
-                self._save_wav_with_metadata(dist_path, ir_full, dist_path.name, subtype='FLOAT')
+                self._save_wav_with_metadata(
+                    dist_path, ir_full, dist_path.name, subtype='FLOAT',
+                    capture_metadata=result['capture_metadata'])
                 logger.info(f"Saved Distortion IR: {dist_path.name}")
 
                 saved_metrics = metrics

@@ -3,6 +3,7 @@ import numpy as np
 from loguru import logger
 
 from nfs.datatypes import CylindricalPosition
+from nfs.utils.geometry import cart_to_cyl
 
 
 class SphericalMeasurementPointsArcs:
@@ -78,8 +79,7 @@ class SphericalMeasurementPointsArcs:
         y = np.append(y, y_inner)
         z = np.append(z, z_inner)
 
-        r_temp = np.sqrt(x ** 2 + y ** 2)
-        theta_cyl_temp = np.arctan2(x, y) / np.pi * 180
+        r_temp, theta_cyl_temp, z = cart_to_cyl(x, y, z)
 
         # r_temp = np.around(r_temp, 2)
         theta_cyl_temp = np.around(theta_cyl_temp, 0)
